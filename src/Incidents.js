@@ -1700,7 +1700,7 @@ function LogTab({ incidents, allIncidents, users, isManager, currentUser, onEdit
   const [groupBy, setGroupBy] = useState('none');
   const [selectedId, setSelectedId] = useState(null);
   const [detailTab, setDetailTab] = useState('issue');
-  const [viewMode, setViewMode] = useState('card'); // 'card' | 'table'
+  const [viewMode, setViewMode] = useState('table'); // 'card' | 'table'
   const ctx = { currentUser };
 
   const viewDef = WORKSPACE_VIEWS.find(v=>v.id===workspaceView) || WORKSPACE_VIEWS[0];
