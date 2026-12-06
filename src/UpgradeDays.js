@@ -276,7 +276,7 @@ function HeroBanner({ nextUp, later }) {
 }
 
 // ── Upgrade Card ───────────────────────────────────────────────────────────
-function UpgradeCard({ up, users, currentUser, isManager, selected, toggleOne, openEdit, deleteOne, openComplete, openEditEngineerTime, approveTime, toggleStep, openSteps }) {
+function UpgradeCard({ up, users, currentUser, isManager, selected, toggleOne, toggleAttend, openEdit, deleteOne, openComplete, openEditEngineerTime, approveTime, toggleStep, openSteps }) {
   const [expanded, setExpanded] = useState(false);
   const status        = upgradeStatus(up);
   const col           = C[status] || C.upcoming;
@@ -403,7 +403,7 @@ function UpgradeCard({ up, users, currentUser, isManager, selected, toggleOne, o
                 const bgColor     = attending ? (eTime?.approved ? 'rgba(16,185,129,0.1)' : eTime ? 'rgba(245,158,11,0.08)' : `${col.border}10`) : 'rgba(255,255,255,0.03)';
                 return (
                   <div key={u.id}
-                    onClick={() => isManager && toggleOne !== undefined && (function(){ /* handled by parent */ })()}
+                    onClick={() => isManager && toggleAttend(up.id, u.id)}
                     style={{
                       display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px',
                       borderRadius: 10, border: `1px solid ${borderColor}`,
@@ -994,6 +994,7 @@ export default function UpgradeDays({ users, upgrades, setUpgrades, isManager, c
           isManager={isManager}
           selected={selected}
           toggleOne={toggleOne}
+          toggleAttend={toggleAttend}
           openEdit={openEdit}
           deleteOne={deleteOne}
           openComplete={openComplete}
