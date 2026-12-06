@@ -143,6 +143,46 @@ function nowLocalDateTime(){
   return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+// ── OnCall hours detection ─────────────────────────────────────────────────
+// OnCall window: Mon–Fri 18:00→next-day 09:00, all day Sat & Sun
+function isOnCallHours(dateStr, timeStr) {
+  // dateStr: 'YYYY-MM-DD', timeStr: 'HH:MM' or 'YYYY-MM-DDTHH:MM' or ''
+  if (!dateStr) return false;
+  const date = new Date(dateStr + 'T12:00:00'); // noon local — avoids DST edge
+  const dow = date.getDay(); // 0=Sun, 6=Sat
+  if (dow === 0 || dow === 6) return true; // whole weekend = OnCall
+  // Weekday: OnCall if time ≥ 18:00 OR time < 09:00
+  if (!timeStr) return false;
+  const timePart = timeStr.includes('T') ? timeStr.split('T')[1].slice(0,5) : timeStr.slice(0,5);
+  const [h, m] = timePart.split(':').map(Number);
+  if (isNaN(h)) return false;
+  const mins = h * 60 + m;
+  return mins >= 18 * 60 || mins < 9 * 60;
+}
+
+// Given a startTime datetime-local string, detect and return { isDaily, label, reason }
+function detectIncidentType(startTime) {
+  if (!startTime) return { isOnCall: false, reason: '' };
+  const dateStr = startTime.slice(0,10);
+  const timeStr = startTime.slice(11,16);
+  const onCall = isOnCallHours(dateStr, timeStr);
+  const date = new Date(dateStr + 'T12:00:00');
+  const dow = date.getDay();
+  const dayNames = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+  let reason = '';
+  if (dow === 0 || dow === 6) {
+    reason = `${dayNames[dow]} — all day is OnCall`;
+  } else if (onCall) {
+    const [h] = timeStr.split(':').map(Number);
+    reason = h >= 18
+      ? `${timeStr} on ${dayNames[dow]} is after 18:00 — OnCall hours`
+      : `${timeStr} on ${dayNames[dow]} is before 09:00 — OnCall hours`;
+  } else {
+    reason = `${timeStr} on ${dayNames[dow]} is between 09:00–18:00 — Daily hours`;
+  }
+  return { isOnCall: onCall, reason };
+}
+
 function fmtUTC(v){
   if (!v) return '';
   const d = new Date(v);
@@ -1251,6 +1291,16 @@ function Modal({editId,form,setForm,onSave,onClose,users,currentUser,isManager,w
   const active=EDITOR_TABS.find(t=>t.id===tab);
   const filled=EDITOR_TABS.reduce((a,t)=>({...a,[t.id]:!!(form[t.field]||'').trim()}),{});
 
+  // OnCall / Daily validation
+  const typeDetection = useMemo(()=>{
+    if (!form.startTime) return null;
+    return detectIncidentType(form.startTime);
+  }, [form.startTime]);
+  const typeMismatch = typeDetection && (
+    (form.isDaily && typeDetection.isOnCall) ||
+    (!form.isDaily && !typeDetection.isOnCall)
+  );
+
   return (
     <div style={{position:'fixed',inset:0,zIndex:9000,background:'rgba(0,0,0,0.85)',backdropFilter:'blur(8px)',WebkitBackdropFilter:'blur(8px)',display:'flex',alignItems:'center',justifyContent:'center',padding:20,animation:'fadeInOverlay .2s ease'}}>
       <style>{`
@@ -1321,6 +1371,42 @@ function Modal({editId,form,setForm,onSave,onClose,users,currentUser,isManager,w
               </div>
             )}
           </div>
+          {/* OnCall / Daily validation warning */}
+          {typeDetection && typeMismatch && (
+            <div style={{
+              marginTop:10,padding:'9px 14px',borderRadius:8,
+              background: typeDetection.isOnCall ? 'rgba(239,68,68,0.08)' : 'rgba(99,102,241,0.08)',
+              border: `1px solid ${typeDetection.isOnCall ? 'rgba(239,68,68,0.3)' : 'rgba(99,102,241,0.3)'}`,
+              display:'flex',alignItems:'center',gap:10,flexWrap:'wrap',
+            }}>
+              <span style={{fontSize:13}}>{typeDetection.isOnCall ? '⚠️' : 'ℹ️'}</span>
+              <span style={{flex:1,fontSize:12,color:'rgba(255,255,255,0.75)'}}>
+                <b style={{color: typeDetection.isOnCall ? '#fca5a5' : '#a5b4fc'}}>
+                  {typeDetection.isOnCall ? 'Looks like OnCall hours' : 'Looks like Daily hours'}
+                </b>
+                {' — '}{typeDetection.reason}.
+                {' Type is set to '}
+                <b style={{color:'rgba(255,255,255,0.9)'}}>{form.isDaily ? 'Daily' : 'On-Call'}</b>.
+              </span>
+              <button
+                onClick={()=>setForm(f=>({...f,isDaily:!typeDetection.isOnCall}))}
+                style={{
+                  background: typeDetection.isOnCall ? 'rgba(239,68,68,0.15)' : 'rgba(99,102,241,0.15)',
+                  border: `1px solid ${typeDetection.isOnCall ? 'rgba(239,68,68,0.4)' : 'rgba(99,102,241,0.4)'}`,
+                  borderRadius:6,padding:'4px 12px',cursor:'pointer',
+                  color: typeDetection.isOnCall ? '#fca5a5' : '#a5b4fc',
+                  fontSize:11,fontWeight:700,whiteSpace:'nowrap',
+                }}>
+                Switch to {typeDetection.isOnCall ? '🚨 On-Call' : '📋 Daily'}
+              </button>
+            </div>
+          )}
+          {/* Confirmation hint when type matches */}
+          {typeDetection && !typeMismatch && (
+            <div style={{marginTop:8,fontSize:11,color:'rgba(255,255,255,0.3)',paddingLeft:2}}>
+              ✓ {typeDetection.reason}
+            </div>
+          )}
         </div>
         <div style={{flex:1,display:'flex',minHeight:0}}>
           <div style={{width:160,flexShrink:0,background:'rgba(255,255,255,0.02)',borderRight:'1px solid rgba(255,255,255,0.07)',display:'flex',flexDirection:'column',paddingTop:8,gap:2}}>
@@ -1614,6 +1700,7 @@ function LogTab({ incidents, allIncidents, users, isManager, currentUser, onEdit
   const [groupBy, setGroupBy] = useState('none');
   const [selectedId, setSelectedId] = useState(null);
   const [detailTab, setDetailTab] = useState('issue');
+  const [viewMode, setViewMode] = useState('card'); // 'card' | 'table'
   const ctx = { currentUser };
 
   const viewDef = WORKSPACE_VIEWS.find(v=>v.id===workspaceView) || WORKSPACE_VIEWS[0];
@@ -1667,8 +1754,19 @@ function LogTab({ incidents, allIncidents, users, isManager, currentUser, onEdit
           );
         })}
         <div style={{marginLeft:'auto',display:'flex',alignItems:'center',gap:6}}>
+          {/* View mode toggle */}
+          <div style={{display:'flex',background:'rgba(255,255,255,0.04)',borderRadius:8,padding:3,gap:2}}>
+            {[{id:'card',icon:'▤',title:'Card view'},{id:'table',icon:'☰',title:'Table view'}].map(({id,icon,title})=>(
+              <button key={id} title={title} onClick={()=>{ setViewMode(id); setSelectedId(null); }} style={{
+                width:30,height:26,borderRadius:6,border:'none',cursor:'pointer',fontSize:14,
+                background:viewMode===id?'rgba(255,255,255,0.12)':'transparent',
+                color:viewMode===id?'#fff':'rgba(255,255,255,0.35)',transition:'all .15s',
+              }}>{icon}</button>
+            ))}
+          </div>
+          <span style={{width:1,height:16,background:'rgba(255,255,255,0.1)',margin:'0 2px'}}/>
           <span style={{fontSize:11,color:'rgba(255,255,255,0.3)'}}>Group by</span>
-          <select className="form-input" style={{width:118,fontSize:12}} value={groupBy} onChange={e=>setGroupBy(e.target.value)}>
+          <select className="form-input" style={{width:118,fontSize:12}} value={groupBy} onChange={e=>setGroupBy(e.target.value)} disabled={viewMode==='table'}>
             <option value="none">None</option>
             <option value="severity">Severity</option>
             <option value="status">Status</option>
@@ -1682,6 +1780,112 @@ function LogTab({ incidents, allIncidents, users, isManager, currentUser, onEdit
 
       {scoped.length===0 ? (
         <EmptyState icon="🎉" title="Nothing in this view" sub="All clear — or try a different view filter above."/>
+      ) : viewMode==='table' ? (
+        // ── Table view ───────────────────────────────────────────────────────
+        <div style={{overflowX:'auto',borderRadius:12,border:'1px solid rgba(255,255,255,0.08)'}}>
+          <table style={{width:'100%',borderCollapse:'collapse',fontSize:12.5}}>
+            <thead>
+              <tr style={{background:'rgba(255,255,255,0.04)',borderBottom:'1px solid rgba(255,255,255,0.1)'}}>
+                {[
+                  {label:'Severity', w:100},
+                  {label:'Title',    w:'auto'},
+                  {label:'Type',     w:110},
+                  {label:'Status',   w:110},
+                  {label:'Assigned', w:120},
+                  {label:'Date',     w:90},
+                  {label:'Start',    w:90},
+                  {label:'Hours',    w:60},
+                  {label:'Env',      w:70},
+                  {label:'SLA',      w:90},
+                  {label:'',         w:90},
+                ].map(({label,w},i)=>(
+                  <th key={i} style={{
+                    padding:'10px 12px',textAlign:'left',fontWeight:700,
+                    fontSize:10,color:'rgba(255,255,255,0.4)',letterSpacing:'0.5px',
+                    textTransform:'uppercase',whiteSpace:'nowrap',
+                    width:w==='auto'?undefined:w,
+                  }}>{label}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {scoped.map((inc,idx)=>{
+                const sevC=SEV[inc.severity]||SEV.Low;
+                const staC=STA[inc.status]||STA.Investigating;
+                const assignee=users.find(u=>u.id===inc.assigned_to);
+                const sla=slaRisk(inc);
+                const canEditRow=isManager||inc.assigned_to===currentUser;
+                return (
+                  <tr key={inc.id}
+                    onClick={()=>onView(inc)}
+                    style={{
+                      borderBottom:'1px solid rgba(255,255,255,0.05)',
+                      background:idx%2===0?'transparent':'rgba(255,255,255,0.015)',
+                      cursor:'pointer',transition:'background .12s',
+                    }}
+                    onMouseEnter={e=>e.currentTarget.style.background='rgba(0,194,255,0.05)'}
+                    onMouseLeave={e=>e.currentTarget.style.background=idx%2===0?'transparent':'rgba(255,255,255,0.015)'}
+                  >
+                    <td style={{padding:'9px 12px',whiteSpace:'nowrap'}}>
+                      <div style={{display:'flex',alignItems:'center',gap:6}}>
+                        <span style={{width:7,height:7,borderRadius:'50%',background:sevC.dot,flexShrink:0,boxShadow:`0 0 5px ${sevC.dot}`}}/>
+                        <span style={{fontSize:11,color:sevC.text,fontWeight:700}}>{inc.severity}</span>
+                        {inc.isMajor&&<span style={{fontSize:9,fontWeight:800,color:'#fca5a5'}}>MAJ</span>}
+                      </div>
+                    </td>
+                    <td style={{padding:'9px 12px',maxWidth:300}}>
+                      <div style={{fontWeight:600,color:'rgba(255,255,255,0.9)',whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis',maxWidth:300}}>{inc.title}</div>
+                      {inc.env&&<div style={{fontSize:10,color:'rgba(255,255,255,0.3)',marginTop:1}}>{inc.env}</div>}
+                    </td>
+                    <td style={{padding:'9px 12px',whiteSpace:'nowrap'}}>
+                      <TypeBadge isDaily={inc.isDaily} dailyType={inc.dailyType}/>
+                    </td>
+                    <td style={{padding:'9px 12px',whiteSpace:'nowrap'}}>
+                      <span style={{fontSize:11,background:staC.bg,border:`1px solid ${staC.border}`,color:staC.text,borderRadius:6,padding:'2px 7px',fontWeight:600}}>{inc.status}</span>
+                    </td>
+                    <td style={{padding:'9px 12px',whiteSpace:'nowrap'}}>
+                      <div style={{display:'flex',alignItems:'center',gap:5}}>
+                        <Avatar user={assignee} size={16}/>
+                        <span style={{color:'rgba(255,255,255,0.65)',fontSize:11}}>{assignee?.name||inc.assigned_to||'—'}</span>
+                      </div>
+                    </td>
+                    <td style={{padding:'9px 12px',color:'rgba(255,255,255,0.5)',fontFamily:'DM Mono',whiteSpace:'nowrap',fontSize:11}}>{(inc.date||'').slice(0,10)||'—'}</td>
+                    <td style={{padding:'9px 12px',color:'rgba(255,255,255,0.5)',fontFamily:'DM Mono',whiteSpace:'nowrap',fontSize:11}}>
+                      {inc.startTime ? inc.startTime.slice(11,16) : '—'}
+                    </td>
+                    <td style={{padding:'9px 12px',textAlign:'center',whiteSpace:'nowrap'}}>
+                      {!inc.isDaily&&inc.hours>0?(
+                        <span style={{fontSize:11,color:'#fcd34d',fontWeight:700}}>{inc.hours}h</span>
+                      ):<span style={{color:'rgba(255,255,255,0.2)'}}>—</span>}
+                    </td>
+                    <td style={{padding:'9px 12px',color:'rgba(255,255,255,0.45)',fontSize:11,whiteSpace:'nowrap'}}>{inc.env||'—'}</td>
+                    <td style={{padding:'9px 12px',whiteSpace:'nowrap'}}>
+                      {sla?(
+                        <span style={{fontSize:10,fontWeight:700,color:sla.level==='breached'?'#fca5a5':'#fcd34d'}}>
+                          {sla.level==='breached'?'🔴 Breached':'🟡 At risk'}
+                        </span>
+                      ):(
+                        inc.status==='Resolved'
+                          ?<span style={{fontSize:10,color:'#4ade80'}}>✓ OK</span>
+                          :<span style={{fontSize:10,color:'rgba(255,255,255,0.2)'}}>—</span>
+                      )}
+                    </td>
+                    <td style={{padding:'9px 12px',whiteSpace:'nowrap'}} onClick={e=>e.stopPropagation()}>
+                      <div style={{display:'flex',gap:4}}>
+                        {canEditRow&&inc.status!=='Resolved'&&(
+                          <button onClick={()=>onResolve(inc.id)} style={{background:'rgba(34,197,94,0.1)',border:'1px solid rgba(34,197,94,0.25)',borderRadius:5,padding:'3px 8px',cursor:'pointer',color:'#4ade80',fontSize:10,fontWeight:600}}>✓</button>
+                        )}
+                        {canEditRow&&(
+                          <button onClick={()=>onEdit(inc)} style={{background:'rgba(255,255,255,0.05)',border:'1px solid rgba(255,255,255,0.1)',borderRadius:5,padding:'3px 8px',cursor:'pointer',color:'rgba(255,255,255,0.5)',fontSize:10}}>✏</button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       ) : selectedId && selected ? (
         // Split view: list on left, detail on right
         <div style={{display:'flex',gap:16,minHeight:600}}>
@@ -2009,11 +2213,15 @@ export default function Incidents({
   };
 
   const openAdd = () => {
+    const startTime = nowLocalDateTime();
+    const { isOnCall } = detectIncidentType(startTime);
+    // Auto-detect type unless a specific view filter is active
+    const autoIsDaily = view === 'daily' ? true : view === 'oncall' ? false : !isOnCall;
     setForm({...BLANK,
       assigned_to: isManager ? (users[0]?.id || currentUser) : currentUser,
-      isDaily: view === 'daily',
+      isDaily: autoIsDaily,
       date: new Date().toISOString().slice(0,10),
-      startTime: nowLocalDateTime(),
+      startTime,
     });
     setEditId(null); setShowModal(true);
   };
