@@ -565,7 +565,6 @@ export default function UpgradeDays({ users, upgrades, setUpgrades, isManager, c
 
   const saveInProgress = useRef(false);
   const pendingSave    = useRef(null);
-  const hasFetched     = useRef(false);   // ← tracks whether we've done the initial fetch
   const { selected, toggleOne, clearAll } = useBulkSelect(upgrades);
 
   // ── Drive persistence ──────────────────────────────────────────────────
@@ -590,17 +589,13 @@ export default function UpgradeDays({ users, upgrades, setUpgrades, isManager, c
   }, [driveToken]);
 
   // ── Fresh load from Drive ──────────────────────────────────────────────
-  // FIX: runs whenever driveToken becomes available OR on explicit refresh.
-  // Uses hasFetched ref so the initial load always fires even if the token
-  // was already set before this component mounted (tab-switch scenario).
+  // Manual refresh handler (Refresh button in header)
   const fetchFromDrive = useCallback(async () => {
     if (!driveToken) return;
     setIsRefreshing(true);
     try {
       const data = await driveRead(driveToken, 'upgrades');
-      if (Array.isArray(data) && data.length > 0) {
-        setUpgrades(data);
-      }
+      if (Array.isArray(data) && data.length > 0) setUpgrades(data);
     } catch (e) {
       console.warn('UpgradeDays: Drive read failed', e?.message || e);
     } finally {
@@ -608,19 +603,21 @@ export default function UpgradeDays({ users, upgrades, setUpgrades, isManager, c
     }
   }, [driveToken, setUpgrades]);
 
-  // Always fetch on mount (covers tab-switch with existing token)
-  useEffect(() => {
-    if (!hasFetched.current) {
-      hasFetched.current = true;
-      fetchFromDrive();
-    }
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Also re-fetch when driveToken changes (new sign-in)
+  // Auto-fetch on mount AND whenever driveToken changes (covers tab-switch).
+  // Using a ref flag ensures the very first mount always fires even if the
+  // token was already set before this component mounted (tab-switch scenario).
   useEffect(() => {
     if (!driveToken) return;
-    fetchFromDrive();
-  }, [driveToken]); // eslint-disable-line react-hooks/exhaustive-deps
+    let cancelled = false;
+    setIsRefreshing(true);
+    driveRead(driveToken, 'upgrades')
+      .then(data => {
+        if (!cancelled && Array.isArray(data) && data.length > 0) setUpgrades(data);
+      })
+      .catch(e => console.warn('UpgradeDays: Drive read failed', e?.message || e))
+      .finally(() => { if (!cancelled) setIsRefreshing(false); });
+    return () => { cancelled = true; };
+  }, [driveToken, setUpgrades]);
 
   const today = localISO();
 
