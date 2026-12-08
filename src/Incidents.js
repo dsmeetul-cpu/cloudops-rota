@@ -1391,8 +1391,8 @@ function Modal({editId,form,setForm,onSave,onClose,users,currentUser,isManager,w
               </div>
             )}
           </div>
-          {/* Co-responders — manager only, OnCall only */}
-          {isManager && !form.isDaily && (
+          {/* Co-responders — anyone logging an OnCall incident */}
+          {!form.isDaily && (
             <div style={{marginTop:12,padding:'10px 14px',background:'rgba(245,158,11,0.06)',border:'1px solid rgba(245,158,11,0.2)',borderRadius:8}}>
               <div style={{...fieldLabelStyle,color:'rgba(245,158,11,0.7)',marginBottom:8}}>⚡ Co-responders — also add to payroll</div>
               <div style={{display:'flex',flexWrap:'wrap',gap:6}}>
