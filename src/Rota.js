@@ -99,14 +99,14 @@ function rotaScheduleFor(dateStr, appSettings) {
 }
 
 const SHIFT_COLORS = {
-  daily:       { bg: '#1565c0', label: 'Daily On-Call (09:00–18:00)', text: '#90caf9' },
-  evening:     { bg: '#166534', label: 'Weekday On-Call (paid)',       text: '#bbf7d0' },
-  weekend:     { bg: '#854d0e', label: 'Weekend On-Call (paid)',       text: '#fef08a' },
-  upgrade:     { bg: '#991b1b', label: 'Upgrade Day',                  text: '#fecaca' },
-  holiday:     { bg: '#92400e', label: 'Holiday',                      text: '#fde68a' },
-  bankholiday: { bg: '#7f1d1d', label: 'Bank Holiday',                 text: '#fca5a5' },
-  toil:        { bg: '#5b21b6', label: 'TOIL',                          text: '#ddd6fe' },
-  inactive:    { bg: '#1e293b', label: 'Not on-call yet',              text: '#475569' },
+  daily:       { bg: '#1565c0', label: 'Daily Shift',     text: '#90caf9' },
+  evening:     { bg: '#166534', label: 'Weekday On-Call', text: '#bbf7d0' },
+  weekend:     { bg: '#854d0e', label: 'Weekend On-Call', text: '#fef08a' },
+  upgrade:     { bg: '#991b1b', label: 'Upgrade Day',     text: '#fecaca' },
+  holiday:     { bg: '#92400e', label: 'Holiday',         text: '#fde68a' },
+  bankholiday: { bg: '#7f1d1d', label: 'Bank Holiday',    text: '#fca5a5' },
+  toil:        { bg: '#5b21b6', label: 'TOIL',            text: '#ddd6fe' },
+  inactive:    { bg: '#1e293b', label: 'Not on-call yet', text: '#475569' },
 };
 
 const SHIFT_ABBR = {
@@ -235,15 +235,13 @@ function Avatar({ user, size = 24 }) {
 // ── Shift Legend ──────────────────────────────────────────────────────────────
 function ShiftLegend() {
   return (
-    <div style={{ display:'flex', flexWrap:'wrap', gap:8, marginBottom:12 }}>
+    <div style={{ display:'flex', flexWrap:'wrap', gap:8, marginBottom:12, alignItems:'center' }}>
+      {/* Primary shift chips */}
       {[
-        ['#1e40af', 'D',  'Daily Shift (9am–6pm)'],
-        ['#166534', 'WD', 'Weekday On-Call (18:00–09:00)'],
-        ['#854d0e', 'WE', 'Weekend On-Call (19:00–07:00)'],
+        ['#1e40af', 'D',  'Daily (9am–6pm)'],
+        ['#166534', 'WD', 'Weekday OC (18:00–09:00)'],
+        ['#854d0e', 'WE', 'Weekend OC (19:00–07:00)'],
         ['#991b1b', 'UD', 'Upgrade Day'],
-        ['#92400e', 'H',  'Holiday'],
-        ['#5b21b6', 'T',  'TOIL'],
-        ['#1e293b', '—',  'Not on-call yet'],
       ].map(([bg, abbr, label]) => (
         <div key={label} style={{ display:'flex', alignItems:'center', gap:5, fontSize:11, color:'var(--text-secondary)' }}>
           <div style={{ width:20, height:18, borderRadius:4, background:bg, display:'flex', alignItems:'center', justifyContent:'center', fontSize:9, fontWeight:800, color:'#fff', flexShrink:0 }}>
@@ -252,6 +250,31 @@ function ShiftLegend() {
           {label}
         </div>
       ))}
+      {/* Divider */}
+      <div style={{ width:1, height:16, background:'rgba(255,255,255,0.1)', margin:'0 2px' }} />
+      {/* Overlay row indicators */}
+      {[
+        ['#fbbf24', '🏖 Holiday overlay'],
+        ['#f87171', '🏦 Bank Holiday overlay'],
+        ['#a78bfa', '⏱ TOIL overlay'],
+      ].map(([dot, label]) => (
+        <div key={label} style={{ display:'flex', alignItems:'center', gap:5, fontSize:11, color:'var(--text-secondary)' }}>
+          <div style={{ width:8, height:8, borderRadius:'50%', background:dot, flexShrink:0 }} />
+          {label}
+        </div>
+      ))}
+      {/* Divider */}
+      <div style={{ width:1, height:16, background:'rgba(255,255,255,0.1)', margin:'0 2px' }} />
+      {/* On-call dot */}
+      <div style={{ display:'flex', alignItems:'center', gap:5, fontSize:11, color:'var(--text-secondary)' }}>
+        <div style={{ width:7, height:7, borderRadius:'50%', background:'#22d3ee', boxShadow:'0 0 5px rgba(34,211,238,0.6)', flexShrink:0 }} />
+        On-call active
+      </div>
+      {/* Inactive */}
+      <div style={{ display:'flex', alignItems:'center', gap:5, fontSize:11, color:'var(--text-secondary)' }}>
+        <div style={{ width:20, height:18, borderRadius:4, background:'#1e293b', display:'flex', alignItems:'center', justifyContent:'center', fontSize:9, fontWeight:800, color:'#475569', flexShrink:0 }}>—</div>
+        Not on-call yet
+      </div>
     </div>
   );
 }
@@ -1544,10 +1567,10 @@ function RotaContent({
               <GlobalOnCallBanner weekStart={ws} />
             </div>
             <div style={{ overflowX:'auto' }}>
-            <table style={{ width:'100%', borderCollapse:'separate', borderSpacing:0, tableLayout:'fixed' }}>
+            <table style={{ width:'100%', borderCollapse:'separate', borderSpacing:'3px 3px', tableLayout:'fixed' }}>
               <colgroup>
-                <col style={{ width:140 }} />
-                {wdates.slice(0,7).map((_,i) => <col key={i} />)}
+                <col style={{ width:148 }} />
+                {wdates.slice(0,7).map((_,i) => <col key={i} style={{ width:102 }} />)}
               </colgroup>
               <thead>
                 <tr>
@@ -1631,6 +1654,26 @@ function RotaContent({
                       const curSch = rotaScheduleFor(ds, null);
                       const overnightEndTime = curSch.wdEnd || '09:00';
 
+                      // ── Multi-layer cell: primary shift + overlay rows ──────
+                      // Determine the primary (payroll) shift — the actual scheduled
+                      // work, independent of any leave overlay on the same day.
+                      // overlays = leave/status events that sit below the primary row.
+                      const primaryShift = rotaShift; // what's in the rota (daily/evening/weekend/upgrade/off)
+                      const primaryCol   = active ? (SHIFT_COLORS[primaryShift] || {}) : SHIFT_COLORS.inactive;
+                      const isOnCallShift = primaryShift === 'evening' || primaryShift === 'weekend';
+
+                      // Build overlay rows — anything layered on top of the work shift
+                      const overlays = [];
+                      if (hol)      overlays.push({ key:'hol',  bg:'#92400e', text:'#fde68a', dot:'#fbbf24', label:'🏖 Holiday' });
+                      if (bhOverlay) overlays.push({ key:'bh',  bg:'#7f1d1d', text:'#fca5a5', dot:'#f87171', label:'🏦 Bank Hol' });
+                      if (toilUsed) overlays.push({ key:'toil', bg:'#5b21b6', text:'#ddd6fe', dot:'#a78bfa', label:`⏱ TOIL ${toilUsed.hours||''}h` });
+                      if (upg && !hol) overlays.push({ key:'upg', bg:'#991b1b', text:'#fecaca', dot:'#fca5a5', label:'🔧 Upgrade' });
+
+                      // For a pure bank holiday day (no rota shift), treat BH as the primary
+                      const pureBH = bh && primaryShift === 'off' && !hol;
+                      const effectivePrimaryShift = pureBH ? 'bankholiday' : primaryShift;
+                      const effectivePrimaryCol   = pureBH ? SHIFT_COLORS.bankholiday : primaryCol;
+
                       return (
                         <td key={ds} data-cell={`${u.id}::${ds}`} style={{ textAlign:'center', padding:'3px 2px',
                           background: isHighlighted ? 'rgba(239,68,68,0.16)' : (isWkd?'rgba(255,255,255,0.02)':undefined),
@@ -1638,11 +1681,14 @@ function RotaContent({
                           borderRadius: isHighlighted ? 6 : undefined,
                           transition:'background 0.4s, box-shadow 0.4s',
                           verticalAlign:'top' }}>
+                          {/* Inactive / not on-call */}
                           {!active && !hol && !bh && (
                             <div style={{ background:'rgba(30,41,59,0.6)', borderRadius:5, padding:'4px 4px', fontSize:9, color:'#334155', fontStyle:'italic', minWidth:30 }}>
                               {status?.type==='terminated'?'left':status?.type==='not_started'?'tbc':'—'}
                             </div>
                           )}
+
+                          {/* ── Layered cell ── */}
                           {(active || hol || bh) && (
                             <>
                               <div
@@ -1655,7 +1701,7 @@ function RotaContent({
                                   if (!canEdit || !active) return;
                                   if (paintMode) {
                                     if (e.ctrlKey || e.metaKey || e.shiftKey) toggleBulk(u.id, ds);
-                                    return; // painting is already applied on mouseDown/mouseEnter above
+                                    return;
                                   }
                                   if (e.ctrlKey || e.metaKey || e.shiftKey) { toggleBulk(u.id, ds); }
                                   else { setEditCell(null); openCellEditor(u.id, ds, e); }
@@ -1665,33 +1711,95 @@ function RotaContent({
                                   e.preventDefault();
                                   setEditCell(null); openCellEditor(u.id, ds, e);
                                 }}
-                                title={canEdit&&active ? `${displayCol.label||s}${toilUsed?' + TOIL Used':''}${bhOverlay?' + Bank Holiday':''}${upg&&!hol?' + Upgrade Day':''}${isLocked(u.id,ds)?' 🔒 Locked':''} — ${paintMode ? 'click/drag to paint, right-click for detailed editor' : 'click to edit, right-click for detailed editor, Ctrl+click to bulk select'}` : `${displayCol.label||s}${toilUsed?' + TOIL Used':''}`}
+                                title={canEdit&&active
+                                  ? `${effectivePrimaryCol.label||effectivePrimaryShift}${overlays.map(o=>' + '+o.label.replace(/[^\w\s]/g,'')).join('')}${isLocked(u.id,ds)?' 🔒 Locked':''} — ${paintMode?'click/drag to paint, right-click for detailed editor':'click to edit, right-click for detailed editor, Ctrl+click to bulk select'}`
+                                  : `${effectivePrimaryCol.label||effectivePrimaryShift}${overlays.map(o=>' + '+o.label.replace(/[^\w\s]/g,'')).join('')}`}
                                 style={{
-                                  background: isBulkSel ? 'rgba(59,130,246,0.25)' : displayCol.bg ? displayCol.bg+'55' : 'transparent',
-                                  color: displayCol.text||'#475569',
-                                  border: isBulkSel ? '2px solid #3b82f6' : isEditTarget ? `2px solid #94a3b8` : toilUsed ? `1px solid #7c3aed` : displayCol.bg ? `1px solid ${displayCol.bg}88` : '1px solid transparent',
-                                  borderRadius:6, padding:'4px 4px', fontSize:9, fontWeight:800,
-                                  cursor:canEdit&&active?'pointer':'default', userSelect:'none',
-                                  lineHeight:1.3, minWidth:30, position:'relative',
-                                  transition:'border-color 0.1s, background 0.1s',
-                                  boxShadow: toilUsed ? '0 0 0 2px rgba(124,58,237,0.35)' : isEditTarget ? '0 0 0 3px rgba(148,163,184,0.2)' : 'none',
+                                  position: 'relative',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  borderRadius: 7,
+                                  overflow: 'hidden',
+                                  border: isBulkSel
+                                    ? '2px solid #3b82f6'
+                                    : isEditTarget
+                                      ? '2px solid #94a3b8'
+                                      : overlays.length > 0
+                                        ? `1px solid ${overlays[0].bg}88`
+                                        : effectivePrimaryCol.bg
+                                          ? `1px solid ${effectivePrimaryCol.bg}66`
+                                          : '1px solid rgba(255,255,255,0.06)',
+                                  background: isBulkSel
+                                    ? 'rgba(59,130,246,0.18)'
+                                    : effectivePrimaryCol.bg
+                                      ? effectivePrimaryCol.bg+'33'
+                                      : 'rgba(30,41,59,0.5)',
+                                  cursor: canEdit&&active ? 'pointer' : 'default',
+                                  userSelect: 'none',
+                                  transition: 'border-color 0.1s, background 0.1s',
+                                  boxShadow: isBulkSel
+                                    ? '0 0 0 2px rgba(59,130,246,0.3)'
+                                    : isEditTarget
+                                      ? '0 0 0 3px rgba(148,163,184,0.2)'
+                                      : 'none',
+                                  minWidth: 56,
                                 }}>
-                                {hol ? 'H' : (SHIFT_ABBR[s]||'—')}
-                                {toilUsed && (
-                                  <span style={{ position:'absolute', top:-5, left:-5, background:'#5b21b6', color:'#ddd6fe', fontSize:7, fontWeight:900, padding:'1px 3px', borderRadius:3, lineHeight:1.2, border:'1px solid rgba(0,0,0,0.4)' }}>T</span>
+
+                                {/* On-call active dot */}
+                                {isOnCallShift && (
+                                  <span style={{ position:'absolute', top:4, right:5, width:5, height:5, borderRadius:'50%', background:'#22d3ee', boxShadow:'0 0 5px rgba(34,211,238,0.7)', zIndex:2, flexShrink:0 }} />
                                 )}
-                                {bhOverlay && (
-                                  <span style={{ position:'absolute', top:-4, right:upg&&!hol?12:-4, background:'#7f1d1d', color:'#fca5a5', fontSize:7, fontWeight:800, padding:'1px 3px', borderRadius:3, lineHeight:1.2, border:'1px solid rgba(0,0,0,0.3)' }}>BH</span>
-                                )}
-                                {upg && !hol && (
-                                  <span style={{ position:'absolute', top:-4, right:-4, background:'#991b1b', color:'#fecaca', fontSize:7, fontWeight:800, padding:'1px 3px', borderRadius:3, lineHeight:1.2, border:'1px solid rgba(0,0,0,0.3)' }}>UD</span>
-                                )}
+
+                                {/* Lock indicator */}
                                 {isLocked(u.id,ds) && (
-                                  <span style={{ position:'absolute', bottom:-3, right:-3, fontSize:7, lineHeight:1 }}>🔒</span>
+                                  <span style={{ position:'absolute', bottom:2, right:3, fontSize:7, lineHeight:1, zIndex:2 }}>🔒</span>
                                 )}
-                                {isOvernight&&<div style={{ fontSize:7, color:displayCol.text, opacity:0.8, marginTop:1 }}>→{overnightEndTime}</div>}
+
+                                {/* Primary shift row */}
+                                <div style={{
+                                  display: 'flex', alignItems: 'center', gap: 5,
+                                  padding: overlays.length > 0 ? '5px 7px 4px' : '7px 7px',
+                                  flex: 1,
+                                }}>
+                                  {/* Abbr badge */}
+                                  <div style={{
+                                    width: 22, height: 22, borderRadius: 5, flexShrink: 0,
+                                    background: effectivePrimaryCol.bg || '#1e293b',
+                                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                                    fontSize: (SHIFT_ABBR[effectivePrimaryShift]||'').length > 1 ? 7 : 9,
+                                    fontWeight: 900, color: '#fff', letterSpacing: '-0.03em',
+                                  }}>
+                                    {SHIFT_ABBR[effectivePrimaryShift] || '—'}
+                                  </div>
+                                  {/* Name + time */}
+                                  <div style={{ flex:1, minWidth:0, textAlign:'left' }}>
+                                    <div style={{ fontSize:9, fontWeight:700, color: effectivePrimaryCol.text||'#475569', lineHeight:1.2, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>
+                                      {effectivePrimaryCol.label || effectivePrimaryShift}
+                                    </div>
+                                    {isOvernight && (
+                                      <div style={{ fontSize:7, color: effectivePrimaryCol.text, opacity:0.65, marginTop:1 }}>→{overnightEndTime}</div>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {/* Overlay rows */}
+                                {overlays.map((ov, oi) => (
+                                  <div key={ov.key} style={{
+                                    display: 'flex', alignItems: 'center', gap: 4,
+                                    padding: oi === overlays.length-1 ? '3px 7px 5px' : '3px 7px 2px',
+                                    borderTop: '1px solid rgba(255,255,255,0.06)',
+                                    background: ov.bg+'18',
+                                  }}>
+                                    <div style={{ width:6, height:6, borderRadius:'50%', background:ov.dot, flexShrink:0 }} />
+                                    <span style={{ fontSize:8, fontWeight:700, color:ov.text, letterSpacing:'0.01em', whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>
+                                      {ov.label}
+                                    </span>
+                                  </div>
+                                ))}
                               </div>
-                              {hasCarryOver&&(
+
+                              {/* Carry-over strip (overnight continuation) */}
+                              {hasCarryOver && (
                                 <div style={{ marginTop:2, background:(prevCol.bg||'#166534')+'33', color:prevCol.text||'#bbf7d0', border:`1px solid ${prevCol.bg||'#166534'}66`, borderRadius:6, padding:'2px 4px', fontSize:8, fontWeight:600, lineHeight:1.3 }}>
                                   ←{carryEndTime}<div style={{ fontSize:7, opacity:0.8 }}>cont.</div>
                                 </div>
