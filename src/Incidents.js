@@ -41,6 +41,7 @@ const BLANK = {
   title:'', severity:'High', status:'Investigating', assigned_to:'',
   date: new Date().toISOString().slice(0,10),
   hours:1, isDaily:false, dailyType:'other',
+  co_responders:[], // array of user IDs who also worked this incident (manager adds themselves here)
   created_by:'',
   issueContent:'', diagnosticsContent:'', resolutionContent:'',
   startTime:'', endTime:'', whoCalled:'', env:'', supLink:'', screenshot:'',
@@ -1093,11 +1094,22 @@ function IncCard({inc,users,isManager,currentUser,onEdit,onDelete,onResolve,onVi
           </div>
           <div style={{fontSize:14,fontWeight:600,color:'var(--text-primary)',marginBottom:3,whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}}>{inc.title}</div>
           {snippet&&<div style={{fontSize:12,color:'var(--text-muted)',lineHeight:1.5,marginBottom:8,display:'-webkit-box',WebkitLineClamp:2,WebkitBoxOrient:'vertical',overflow:'hidden'}}>{snippet}{snippet.length>=140?'…':''}</div>}
-          <div style={{display:'flex',alignItems:'center',gap:10}}>
+          <div style={{display:'flex',alignItems:'center',gap:10,flexWrap:'wrap'}}>
             <div style={{display:'flex',alignItems:'center',gap:6}}>
               <Avatar user={assignee} size={18}/>
               <span style={{fontSize:11,color:'var(--text-muted)'}}>{assignee?.name||inc.assigned_to}</span>
             </div>
+            {/* Co-responders */}
+            {Array.isArray(inc.co_responders)&&inc.co_responders.length>0&&(
+              <div style={{display:'flex',alignItems:'center',gap:4}}>
+                <span style={{fontSize:10,color:'rgba(255,255,255,0.2)'}}>+</span>
+                {inc.co_responders.map(uid=>{
+                  const u=users.find(x=>x.id===uid);
+                  return u?<Avatar key={uid} user={u} size={16}/>:null;
+                })}
+                <span style={{fontSize:10,color:'rgba(245,158,11,0.6)',fontWeight:600}}>co-resp.</span>
+              </div>
+            )}
             <span style={{fontSize:10,color:'rgba(255,255,255,0.2)'}}>·</span>
             <span style={{fontSize:10,color:'var(--text-muted)',fontFamily:'DM Mono'}}>{(inc.date||'').slice(0,10)}</span>
           </div>
@@ -1263,10 +1275,18 @@ function DetailView({inc, users, isManager, currentUser, onClose, onEdit, onReso
             { label:'Assigned To', value: assignee ? (
               <span style={{display:'flex',alignItems:'center',gap:5}}><Avatar user={assignee} size={16}/><span>{assignee.name}</span></span>
             ) : inc.assigned_to || '—' },
+            ...(!inc.isDaily && Array.isArray(inc.co_responders) && inc.co_responders.length>0 ? [{
+              label:'Co-responders',
+              value:(
+                <span style={{display:'flex',alignItems:'center',gap:4}}>
+                  {inc.co_responders.map(uid=>{ const u=users.find(x=>x.id===uid); return u?<span key={uid} style={{display:'flex',alignItems:'center',gap:3}}><Avatar user={u} size={14}/><span style={{fontSize:11}}>{u.name}</span></span>:null; })}
+                </span>
+              )
+            }] : []),
             { label:'Date', value: (inc.date||'').slice(0,10) || '—' },
             { label:'Logged', value: inc.created_at ? new Date(inc.created_at).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'2-digit',hour:'2-digit',minute:'2-digit'}) : '—' },
             { label:'Updated', value: inc.updated_at ? new Date(inc.updated_at).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'2-digit',hour:'2-digit',minute:'2-digit'}) : '—' },
-            ...(!inc.isDaily ? [{ label:'Payroll Hours', value: `${inc.hours || 1}h` }] : []),
+            ...(!inc.isDaily ? [{ label:'Payroll Hours', value: `${inc.hours || 1}h each` }] : []),
           ].map(({label, value}, i) => (
             <div key={i} style={{display:'flex',flexDirection:'column',justifyContent:'center',padding:'8px 18px',borderRight:'1px solid rgba(255,255,255,0.06)',flexShrink:0}}>
               <div style={{fontSize:9,color:'rgba(255,255,255,0.3)',textTransform:'uppercase',letterSpacing:'0.8px',marginBottom:3,fontWeight:600}}>{label}</div>
@@ -1371,6 +1391,40 @@ function Modal({editId,form,setForm,onSave,onClose,users,currentUser,isManager,w
               </div>
             )}
           </div>
+          {/* Co-responders — manager only, OnCall only */}
+          {isManager && !form.isDaily && (
+            <div style={{marginTop:12,padding:'10px 14px',background:'rgba(245,158,11,0.06)',border:'1px solid rgba(245,158,11,0.2)',borderRadius:8}}>
+              <div style={{...fieldLabelStyle,color:'rgba(245,158,11,0.7)',marginBottom:8}}>⚡ Co-responders — also add to payroll</div>
+              <div style={{display:'flex',flexWrap:'wrap',gap:6}}>
+                {users.filter(u=>u.id!==form.assigned_to).map(u=>{
+                  const coR = Array.isArray(form.co_responders) ? form.co_responders : [];
+                  const active = coR.includes(u.id);
+                  return (
+                    <button key={u.id} type="button" onClick={()=>setForm(f=>{
+                      const cur = Array.isArray(f.co_responders) ? f.co_responders : [];
+                      return {...f, co_responders: active ? cur.filter(id=>id!==u.id) : [...cur, u.id]};
+                    })} style={{
+                      display:'flex',alignItems:'center',gap:6,
+                      padding:'5px 10px',borderRadius:20,cursor:'pointer',
+                      border:`1px solid ${active?'rgba(245,158,11,0.5)':'rgba(255,255,255,0.1)'}`,
+                      background:active?'rgba(245,158,11,0.15)':'rgba(255,255,255,0.03)',
+                      color:active?'#fcd34d':'rgba(255,255,255,0.45)',
+                      fontSize:12,fontWeight:active?700:400,transition:'all .15s',
+                    }}>
+                      <Avatar user={u} size={18}/>
+                      {u.name}
+                      {active && <span style={{fontSize:10}}>✓</span>}
+                    </button>
+                  );
+                })}
+              </div>
+              {Array.isArray(form.co_responders) && form.co_responders.length > 0 && (
+                <div style={{marginTop:8,fontSize:11,color:'rgba(245,158,11,0.6)'}}>
+                  ⏱ Each co-responder will receive <b>{form.hours}h</b> on their payroll for this incident.
+                </div>
+              )}
+            </div>
+          )}
           {/* OnCall / Daily validation warning */}
           {typeDetection && typeMismatch && (
             <div style={{
@@ -2180,14 +2234,28 @@ export default function Incidents({
       safe.forEach(inc => {
         if (inc.isDaily) return;
         const hrs = Number(inc.hours) || 0;
-        if (hrs <= 0 || !inc.assigned_to || !inc.date) return;
+        if (hrs <= 0 || !inc.date) return;
         const dow = new Date(inc.date + 'T12:00:00').getDay();
         const isWeekend = dow === 0 || dow === 6;
-        (wanted[inc.assigned_to] ||= []).push({
-          week: `INC ${inc.id}`,
-          date: inc.date,
-          worked_wd: isWeekend ? 0 : hrs,
-          worked_we: isWeekend ? hrs : 0,
+        // Primary assignee
+        if (inc.assigned_to) {
+          (wanted[inc.assigned_to] ||= []).push({
+            week: `INC ${inc.id}`,
+            date: inc.date,
+            worked_wd: isWeekend ? 0 : hrs,
+            worked_we: isWeekend ? hrs : 0,
+          });
+        }
+        // Co-responders (e.g. manager who also worked this incident)
+        const coR = Array.isArray(inc.co_responders) ? inc.co_responders : [];
+        coR.forEach(uid => {
+          if (!uid || uid === inc.assigned_to) return;
+          (wanted[uid] ||= []).push({
+            week: `INC ${inc.id}`,
+            date: inc.date,
+            worked_wd: isWeekend ? 0 : hrs,
+            worked_we: isWeekend ? hrs : 0,
+          });
         });
       });
       let changed = false;
