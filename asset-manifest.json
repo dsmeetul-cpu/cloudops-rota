@@ -1,13 +1,13 @@
 {
   "files": {
     "main.css": "/cloudops-rota/static/css/main.8e6d4e49.css",
-    "main.js": "/cloudops-rota/static/js/main.b4375231.js",
+    "main.js": "/cloudops-rota/static/js/main.1b1bede0.js",
     "index.html": "/cloudops-rota/index.html",
     "main.8e6d4e49.css.map": "/cloudops-rota/static/css/main.8e6d4e49.css.map",
-    "main.b4375231.js.map": "/cloudops-rota/static/js/main.b4375231.js.map"
+    "main.1b1bede0.js.map": "/cloudops-rota/static/js/main.1b1bede0.js.map"
   },
   "entrypoints": [
     "static/css/main.8e6d4e49.css",
-    "static/js/main.b4375231.js"
+    "static/js/main.1b1bede0.js"
   ]
 }
