@@ -2226,45 +2226,150 @@ export default function Incidents({
   const safe = Array.isArray(incidents) ? incidents : [];
 
   // ── Sync incident hours → timesheets (Payroll reads these) ─────────────
+  //
+  // Overlapping incidents on the same date for the same person are merged
+  // using a union-of-intervals approach so only unique on-call time is paid.
+  //
+  // Example: Inc1 21:00–00:00 (3h) + Inc2 22:00–22:30 (0.5h, fully inside)
+  //   → merged span 21:00–00:00 = 3h total (not 3.5h)
+  //
+  // Intervals are built from startTime/endTime when present, otherwise the
+  // incident's `hours` field is treated as a block anchored at startTime (or
+  // just used as-is when no time info exists, to preserve backward compat).
+  //
+  // Overnight spans (e.g. 22:00–02:00) are stored as [1320, 1560+] where
+  // values ≥ 1440 represent minutes into the next day — this lets the merge
+  // algorithm treat them as a single continuous interval per night.
   useEffect(() => {
     if (typeof setTimesheets !== 'function') return;
+
+    // Parse "HH:MM" or ISO datetime string → minutes since midnight (0–1439).
+    // Returns null if unparseable.
+    const toMins = (t) => {
+      if (!t) return null;
+      const part = t.includes('T') ? t.split('T')[1].slice(0, 5) : t.slice(0, 5);
+      const [h, m] = part.split(':').map(Number);
+      if (isNaN(h) || isNaN(m)) return null;
+      return h * 60 + m;
+    };
+
+    // Build [startMins, endMins] for an incident on a given date.
+    // endMins may be > 1440 for overnight spans.
+    // Falls back to [null, null] when time fields are absent.
+    const incInterval = (inc) => {
+      const s = toMins(inc.startTime);
+      const e = toMins(inc.endTime);
+      if (s === null) return null;
+      if (e === null) {
+        // No end time — use hours field to derive end
+        const hrs = Number(inc.hours) || 0;
+        if (hrs <= 0) return null;
+        const endRaw = s + hrs * 60;
+        return [s, endRaw];
+      }
+      // Handle overnight: if end <= start, end is next-day
+      return [s, e <= s ? e + 1440 : e];
+    };
+
+    // Merge a list of [start, end] intervals into union spans.
+    // Returns total unique minutes covered.
+    const mergeIntervals = (intervals) => {
+      if (!intervals.length) return 0;
+      const sorted = [...intervals].sort((a, b) => a[0] - b[0]);
+      let totalMins = 0;
+      let curStart = sorted[0][0];
+      let curEnd   = sorted[0][1];
+      for (let i = 1; i < sorted.length; i++) {
+        const [s, e] = sorted[i];
+        if (s <= curEnd) {
+          // Overlapping or adjacent — extend
+          curEnd = Math.max(curEnd, e);
+        } else {
+          totalMins += curEnd - curStart;
+          curStart = s;
+          curEnd   = e;
+        }
+      }
+      totalMins += curEnd - curStart;
+      return totalMins;
+    };
+
     setTimesheets(prev => {
       const ts = prev && typeof prev === 'object' ? prev : {};
-      const wanted = {};
+
+      // Collect per-person per-date incident lists
+      // rawByUser[uid][date] = [ { hrs, interval } ]
+      const rawByUser = {};
+      const addToUser = (uid, date, hrs, interval) => {
+        ((rawByUser[uid] ||= {})[date] ||= []).push({ hrs, interval });
+      };
+
       safe.forEach(inc => {
         if (inc.isDaily) return;
         const hrs = Number(inc.hours) || 0;
         if (hrs <= 0 || !inc.date) return;
-        const dow = new Date(inc.date + 'T12:00:00').getDay();
-        const isWeekend = dow === 0 || dow === 6;
-        // Primary assignee
-        if (inc.assigned_to) {
-          (wanted[inc.assigned_to] ||= []).push({
-            week: `INC ${inc.id}`,
-            date: inc.date,
-            worked_wd: isWeekend ? 0 : hrs,
-            worked_we: isWeekend ? hrs : 0,
-          });
-        }
-        // Co-responders (e.g. manager who also worked this incident)
-        const coR = Array.isArray(inc.co_responders) ? inc.co_responders : [];
-        coR.forEach(uid => {
-          if (!uid || uid === inc.assigned_to) return;
+        const interval = incInterval(inc); // [startMins, endMins] or null
+        const people = [
+          inc.assigned_to,
+          ...((Array.isArray(inc.co_responders) ? inc.co_responders : [])
+            .filter(uid => uid && uid !== inc.assigned_to)),
+        ].filter(Boolean);
+        people.forEach(uid => addToUser(uid, inc.date, hrs, interval));
+      });
+
+      // Convert rawByUser → wanted rows with merged hours
+      const wanted = {};
+      Object.entries(rawByUser).forEach(([uid, byDate]) => {
+        Object.entries(byDate).forEach(([date, entries]) => {
+          const dow = new Date(date + 'T12:00:00').getDay();
+          const isWeekend = dow === 0 || dow === 6;
+
+          // Split entries into those with time intervals and those without
+          const withTime    = entries.filter(e => e.interval !== null);
+          const withoutTime = entries.filter(e => e.interval === null);
+
+          let mergedHrs = 0;
+
+          if (withTime.length > 0) {
+            // Merge all timed intervals → unique minutes → hours
+            const totalMins = mergeIntervals(withTime.map(e => e.interval));
+            mergedHrs += totalMins / 60;
+          }
+
+          if (withoutTime.length > 0) {
+            // No time info: can't de-overlap, so take the max hours logged
+            // across un-timed incidents (conservative: avoids double-counting
+            // while not discarding genuine separate incidents with no times).
+            const maxUntimed = Math.max(...withoutTime.map(e => e.hrs));
+            // Only add if it exceeds what timed intervals already cover
+            mergedHrs = Math.max(mergedHrs, mergedHrs + 0, maxUntimed);
+            // If we also have timed intervals, take whichever is larger
+            if (withTime.length > 0) {
+              const timedHrs = mergeIntervals(withTime.map(e => e.interval)) / 60;
+              mergedHrs = Math.max(timedHrs, maxUntimed);
+            }
+          }
+
+          mergedHrs = Math.round(mergedHrs * 100) / 100; // 2dp
+          if (mergedHrs <= 0) return;
+
           (wanted[uid] ||= []).push({
-            week: `INC ${inc.id}`,
-            date: inc.date,
-            worked_wd: isWeekend ? 0 : hrs,
-            worked_we: isWeekend ? hrs : 0,
+            week: `INC ${date}`, // keyed by date so all incidents on same day collapse to one row
+            date,
+            worked_wd: isWeekend ? 0 : mergedHrs,
+            worked_we: isWeekend ? mergedHrs : 0,
           });
         });
       });
+
       let changed = false;
       const next = { ...ts };
       const touchedUsers = new Set([...Object.keys(wanted), ...Object.keys(ts)]);
       touchedUsers.forEach(uid => {
         const existing   = Array.isArray(ts[uid]) ? ts[uid] : [];
         const nonIncRows = existing.filter(e => !(e.week || '').startsWith('INC '));
-        const merged     = [...nonIncRows, ...(wanted[uid] || [])];
+        const newRows    = wanted[uid] || [];
+        const merged     = [...nonIncRows, ...newRows];
         if (JSON.stringify(existing) !== JSON.stringify(merged)) {
           next[uid] = merged;
           changed = true;
