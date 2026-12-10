@@ -174,35 +174,120 @@ function isoWeek(date) {
 }
 
 // ── Global OnCall rotation ────────────────────────────────────────────────────
-// From 7 Dec 2026 (W50), UK and France alternate Global OnCall coverage weekly.
-// W50 = UK 🇬🇧, W51 = France 🇫🇷, W52 = UK 🇬🇧, etc.
-const GLOBAL_ONCALL_START = '2026-12-07'; // Monday of W50 2026
-function getGlobalOnCallTeam(weekStartDate) {
-  // weekStartDate: Date object (Monday of the week)
-  const startMs = new Date(GLOBAL_ONCALL_START + 'T00:00:00').getTime();
-  const weekMs  = new Date(weekStartDate.toISOString().slice(0, 10) + 'T00:00:00').getTime();
-  if (weekMs < startMs) return null; // before rotation starts
-  const weeksDiff = Math.round((weekMs - startMs) / (7 * 24 * 60 * 60 * 1000));
-  return weeksDiff % 2 === 0 ? 'uk' : 'france';
+// Global OnCall assignments are stored in appSettings.globalOnCall:
+//   { [weekStartDateStr]: { wd: 'uk'|'fr'|null, we: 'uk'|'fr'|null } }
+// Managers can set WD and WE independently per week via two dropdowns.
+
+const GLOBAL_ONCALL_START = '2026-12-07'; // Earliest week that shows the banner
+
+function getGlobalOnCallEntry(weekStartDate, appSettings) {
+  const ds = weekStartDate.toISOString().slice(0, 10);
+  if (ds < GLOBAL_ONCALL_START) return null;
+  const entry = appSettings?.globalOnCall?.[ds];
+  if (!entry) return null;
+  if (!entry.wd && !entry.we) return null;
+  return entry; // { wd, we }
 }
 
-function GlobalOnCallBanner({ weekStart }) {
-  const team = getGlobalOnCallTeam(weekStart);
-  if (!team) return null;
-  const isUK = team === 'uk';
+const GOC_STYLES = {
+  uk: { flag: '🇬🇧', label: 'UK',     bg: 'rgba(29,78,216,0.18)',  border: 'rgba(96,165,250,0.4)',  color: '#93c5fd' },
+  fr: { flag: '🇫🇷', label: 'France', bg: 'rgba(14,116,144,0.18)', border: 'rgba(34,211,238,0.4)',  color: '#67e8f9' },
+};
+
+function GocBadge({ team, suffix }) {
+  const s = GOC_STYLES[team];
+  if (!s) return null;
   return (
     <div style={{
-      display: 'inline-flex', alignItems: 'center', gap: 5,
-      marginTop: 4,
-      background: isUK ? 'rgba(29,78,216,0.18)' : 'rgba(14,116,144,0.18)',
-      border: `1px solid ${isUK ? 'rgba(96,165,250,0.4)' : 'rgba(34,211,238,0.4)'}`,
-      borderRadius: 5, padding: '2px 8px',
-      fontSize: 10, fontWeight: 700,
-      color: isUK ? '#93c5fd' : '#67e8f9',
-      letterSpacing: 0.3,
+      display: 'inline-flex', alignItems: 'center', gap: 4,
+      background: s.bg, border: `1px solid ${s.border}`,
+      borderRadius: 5, padding: '2px 7px',
+      fontSize: 10, fontWeight: 700, color: s.color, letterSpacing: 0.3,
     }}>
-      <span style={{ fontSize: 13 }}>{isUK ? '🇬🇧' : '🇫🇷'}</span>
-      <span>{isUK ? 'UK' : 'France'} Global OnCall</span>
+      <span style={{ fontSize: 13 }}>{s.flag}</span>
+      <span>{s.label} Global OC {suffix}</span>
+    </div>
+  );
+}
+
+function GlobalOnCallBanner({ weekStart, appSettings, setAppSettings, isManager }) {
+  const ds    = weekStart.toISOString().slice(0, 10);
+  const entry = getGlobalOnCallEntry(weekStart, appSettings);
+  const [editing, setEditing] = React.useState(false);
+
+  const current = appSettings?.globalOnCall?.[ds] || { wd: null, we: null };
+
+  const save = (field, val) => {
+    if (!setAppSettings) return;
+    const updated = {
+      ...appSettings,
+      globalOnCall: {
+        ...(appSettings?.globalOnCall || {}),
+        [ds]: { ...current, [field]: val || null },
+      },
+    };
+    setAppSettings(updated);
+  };
+
+  // Don't render at all before the start date
+  if (ds < GLOBAL_ONCALL_START && !isManager) return null;
+
+  const hasWd = !!current.wd;
+  const hasWe = !!current.we;
+  const sameCoverage = hasWd && hasWe && current.wd === current.we;
+
+  return (
+    <div style={{ marginTop: 4 }}>
+      {/* Badges row */}
+      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+        {sameCoverage ? (
+          <GocBadge team={current.wd} suffix="WD + WE" />
+        ) : (
+          <>
+            {hasWd && <GocBadge team={current.wd} suffix="WD" />}
+            {hasWe && <GocBadge team={current.we} suffix="WE" />}
+          </>
+        )}
+        {!hasWd && !hasWe && ds >= GLOBAL_ONCALL_START && (
+          <div style={{ fontSize: 10, color: '#475569', fontStyle: 'italic' }}>Global OC: unset</div>
+        )}
+        {isManager && (
+          <button onClick={() => setEditing(e => !e)} style={{
+            border: 'none', background: editing ? 'rgba(99,102,241,0.2)' : 'rgba(255,255,255,0.06)',
+            borderRadius: 4, padding: '2px 7px', cursor: 'pointer',
+            fontSize: 10, color: editing ? '#a5b4fc' : '#64748b', fontWeight: 600,
+          }}>
+            {editing ? '✕ Close' : '✏ Set'}
+          </button>
+        )}
+      </div>
+
+      {/* Editor (managers, expanded) */}
+      {isManager && editing && (
+        <div style={{
+          display: 'flex', gap: 10, marginTop: 6, alignItems: 'center', flexWrap: 'wrap',
+          background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.08)',
+          borderRadius: 6, padding: '8px 12px',
+        }}>
+          {[['wd', 'Weekday (WD)'], ['we', 'Weekend (WE)']].map(([field, label]) => (
+            <div key={field} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ fontSize: 11, color: '#94a3b8', fontWeight: 600 }}>{label}</span>
+              <select
+                value={current[field] || ''}
+                onChange={e => save(field, e.target.value)}
+                style={{
+                  background: '#1e293b', border: '1px solid rgba(255,255,255,0.12)',
+                  borderRadius: 4, color: '#e2e8f0', fontSize: 11, padding: '3px 6px', cursor: 'pointer',
+                }}>
+                <option value="">— None —</option>
+                <option value="uk">🇬🇧 UK Global OC</option>
+                <option value="fr">🇫🇷 France Global OC</option>
+              </select>
+            </div>
+          ))}
+          <span style={{ fontSize: 10, color: '#475569' }}>Changes save immediately</span>
+        </div>
+      )}
     </div>
   );
 }
@@ -631,7 +716,7 @@ function CellEditorPopover({ cell, users, rota, holidays, UK_BANK_HOLIDAYS, upgr
 function RotaContent({
   users, rota, setRota, holidays, upgrades, swapRequests, setSwapRequests,
   toil, isManager, UK_BANK_HOLIDAYS, generateRota, generateICalFeed, downloadIcal,
-  onCallGapLog, setOnCallGapLog,
+  onCallGapLog, setOnCallGapLog, appSettings, setAppSettings,
 }) {
   const [startDate,       setStartDate]       = useState(() => new Date().toISOString().slice(0, 10));
   const [weeks,           setWeeks]           = useState(4);
@@ -1486,7 +1571,7 @@ function RotaContent({
             <div key={wi} className="card mb-12">
               <div style={{ marginBottom:10 }}>
                 <div className="card-title" style={{ fontSize:12, color:'#64748b', marginBottom:2 }}>Week of {weekDateStr} <span style={{ color:'#475569', fontFamily:'DM Mono' }}>W{weekNum}</span></div>
-                <GlobalOnCallBanner weekStart={ws} />
+                <GlobalOnCallBanner weekStart={ws} appSettings={appSettings} setAppSettings={setAppSettings} isManager={isManager} />
               </div>
               <div style={{ display:'flex', marginLeft:100, marginBottom:2 }}>
                 {hourCols.map(h=>(
@@ -1564,7 +1649,7 @@ function RotaContent({
           <div key={wi} className="card mb-12" style={{ padding:0, overflow:'hidden' }}>
             <div style={{ padding:'12px 16px 8px' }}>
               <div className="card-title" style={{ fontSize:12, color:'#64748b' }}>Week of {weekDateStr} <span style={{ color:'#475569', fontFamily:'DM Mono' }}>W{weekNum}</span></div>
-              <GlobalOnCallBanner weekStart={ws} />
+              <GlobalOnCallBanner weekStart={ws} appSettings={appSettings} setAppSettings={setAppSettings} isManager={isManager} />
             </div>
             <div style={{ overflowX:'auto' }}>
             <table style={{ width:'100%', borderCollapse:'separate', borderSpacing:'3px 3px', tableLayout:'fixed' }}>
