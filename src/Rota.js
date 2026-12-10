@@ -210,23 +210,14 @@ function GocBadge({ team, suffix }) {
   );
 }
 
-function GlobalOnCallBanner({ weekStart, appSettings, setAppSettings, isManager }) {
+function GlobalOnCallBanner({ weekStart, gocData, onChange, isManager }) {
   const ds    = weekStart.toISOString().slice(0, 10);
-  const entry = getGlobalOnCallEntry(weekStart, appSettings);
   const [editing, setEditing] = React.useState(false);
 
-  const current = appSettings?.globalOnCall?.[ds] || { wd: null, we: null };
+  const current = (gocData && gocData[ds]) || { wd: null, we: null };
 
   const save = (field, val) => {
-    if (!setAppSettings) return;
-    const updated = {
-      ...appSettings,
-      globalOnCall: {
-        ...(appSettings?.globalOnCall || {}),
-        [ds]: { ...current, [field]: val || null },
-      },
-    };
-    setAppSettings(updated);
+    if (onChange) onChange(ds, { ...current, [field]: val || null });
   };
 
   // Don't render at all before the start date
@@ -718,6 +709,23 @@ function RotaContent({
   toil, isManager, UK_BANK_HOLIDAYS, generateRota, generateICalFeed, downloadIcal,
   onCallGapLog, setOnCallGapLog, appSettings, setAppSettings,
 }) {
+  // ── Global OnCall assignments (WD / WE per week) ─────────────────────────
+  // Saved locally in the browser so it always works, and also pushed into
+  // appSettings.globalOnCall when the parent app provides setAppSettings.
+  const GOC_LS_KEY = 'cloudops_global_oncall';
+  const [localGoc, setLocalGoc] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(GOC_LS_KEY) || '{}') || {}; } catch (e) { return {}; }
+  });
+  const gocData = { ...(appSettings?.globalOnCall || {}), ...localGoc };
+  const updateGoc = (ds, entry) => {
+    const next = { ...gocData, [ds]: entry };
+    setLocalGoc(next);
+    try { localStorage.setItem(GOC_LS_KEY, JSON.stringify(next)); } catch (e) { /* storage unavailable */ }
+    if (typeof setAppSettings === 'function') {
+      try { setAppSettings({ ...(appSettings || {}), globalOnCall: next }); } catch (e) { /* parent rejected */ }
+    }
+  };
+
   const [startDate,       setStartDate]       = useState(() => new Date().toISOString().slice(0, 10));
   const [weeks,           setWeeks]           = useState(4);
   const [generated,       setGenerated]       = useState(true);
@@ -1571,7 +1579,7 @@ function RotaContent({
             <div key={wi} className="card mb-12">
               <div style={{ marginBottom:10 }}>
                 <div className="card-title" style={{ fontSize:12, color:'#64748b', marginBottom:2 }}>Week of {weekDateStr} <span style={{ color:'#475569', fontFamily:'DM Mono' }}>W{weekNum}</span></div>
-                <GlobalOnCallBanner weekStart={ws} appSettings={appSettings} setAppSettings={setAppSettings} isManager={isManager} />
+                <GlobalOnCallBanner weekStart={ws} gocData={gocData} onChange={updateGoc} isManager={isManager} />
               </div>
               <div style={{ display:'flex', marginLeft:100, marginBottom:2 }}>
                 {hourCols.map(h=>(
@@ -1649,7 +1657,7 @@ function RotaContent({
           <div key={wi} className="card mb-12" style={{ padding:0, overflow:'hidden' }}>
             <div style={{ padding:'12px 16px 8px' }}>
               <div className="card-title" style={{ fontSize:12, color:'#64748b' }}>Week of {weekDateStr} <span style={{ color:'#475569', fontFamily:'DM Mono' }}>W{weekNum}</span></div>
-              <GlobalOnCallBanner weekStart={ws} appSettings={appSettings} setAppSettings={setAppSettings} isManager={isManager} />
+              <GlobalOnCallBanner weekStart={ws} gocData={gocData} onChange={updateGoc} isManager={isManager} />
             </div>
             <div style={{ overflowX:'auto' }}>
             <table style={{ width:'100%', borderCollapse:'separate', borderSpacing:'3px 3px', tableLayout:'fixed' }}>
