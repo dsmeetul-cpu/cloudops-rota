@@ -139,13 +139,49 @@ function toilAccrualCutoff() {
   return `${year}-12-01`;
 }
 
+// ── Bank Holiday cover TOIL ───────────────────────────────────────────────────
+// Standard working hours are 09:00-18:00 Mon-Fri (9h). When someone is on call
+// over a weekday Bank Holiday (so they cannot take the day off), that standard
+// day is given back to them as TOIL. Applies to ALL bank holidays.
+const BH_TOIL_HOURS = 9;
+
+// Returns [{ userId, date, hours, title }] for every weekday bank holiday that
+// has already happened and was covered on-call by that engineer (not on leave).
+function buildBankHolidayCover(users, rota, bankHolidays, holidays) {
+  if (!rota || !Array.isArray(bankHolidays)) return [];
+  const today = new Date().toISOString().slice(0, 10);
+  const out = [];
+  const shiftOn = (uid, ds) => (rota[uid] || {})[ds];
+  const addDays = (ds, n) => {
+    const d = new Date(ds + 'T12:00:00'); d.setDate(d.getDate() + n);
+    return d.toISOString().slice(0, 10);
+  };
+  bankHolidays.forEach(bh => {
+    const ds  = bh.date;
+    if (!ds || ds > today) return;
+    const dow = new Date(ds + 'T12:00:00').getDay();
+    if (dow === 0 || dow === 6) return; // standard hours are Mon-Fri only
+    (users || []).forEach(u => {
+      const onLeave = (holidays || []).some(h => h.userId === u.id && ds >= h.start && ds <= h.end);
+      if (onLeave) return;
+      const s = shiftOn(u.id, ds);
+      let covered = s === 'evening' || s === 'weekend' || s === 'bankholiday';
+      // Fri-Mon weekend block runs straight through a Mon / Fri bank holiday
+      if (!covered && dow === 1) covered = shiftOn(u.id, addDays(ds, -1)) === 'weekend';
+      if (!covered && dow === 5) covered = shiftOn(u.id, addDays(ds, 1))  === 'weekend';
+      if (covered) out.push({ userId: u.id, date: ds, hours: BH_TOIL_HOURS, title: bh.title || 'Bank Holiday' });
+    });
+  });
+  return out;
+}
+
 // ── TOIL balance calculator ───────────────────────────────────────────────────
 // TOIL accrues ONLY from:
 //   • INC timesheet entries (worked_wd + worked_we on incident rows, filtered by e.date)
 //   • upgradeEntries array (each has .date and .engineerTimes)
 // Standby WD/WE hours do NOT generate TOIL.
 // upgradeEntries: raw upgrades array (pre-filtered or full — filtered here by date & engineerId)
-function calcTOILBalance(timesheetEntries, toilEntries, userId, upgradeEntries = []) {
+function calcTOILBalance(timesheetEntries, toilEntries, userId, upgradeEntries = [], bhCover = []) {
   const ts     = Array.isArray(timesheetEntries) ? timesheetEntries : [];
   const toil   = Array.isArray(toilEntries)      ? toilEntries      : Object.values(toilEntries || {});
   const cutoff = toilAccrualCutoff(); // e.g. "2025-12-01"
@@ -162,6 +198,11 @@ function calcTOILBalance(timesheetEntries, toilEntries, userId, upgradeEntries =
       const et = (up.engineerTimes || []).find(e => e.engineerId === userId && e.approved);
       return a + (et ? (+et.hours || 0) : 0);
     }, 0);
+
+  // ── Bank holiday cover (on-call over a weekday BH → standard day back) ─────
+  const bhCoverList = (Array.isArray(bhCover) ? bhCover : []).filter(c => c.userId === userId);
+  const bhWorked    = bhCoverList.filter(c => (c.date || '') >= cutoff).reduce((a, c) => a + c.hours, 0);
+  const expiredBh   = bhCoverList.filter(c => (c.date || '') <  cutoff).reduce((a, c) => a + c.hours, 0);
 
   // ── Manual TOIL entries (manager-added, within active window) ──────────────
   const manualAccrued = toil
@@ -186,9 +227,9 @@ function calcTOILBalance(timesheetEntries, toilEntries, userId, upgradeEntries =
   const expiredManual = toil
     .filter(t => t.userId === userId && t.type === 'Accrued' && t.status === 'approved' && (t.date || '') < cutoff)
     .reduce((a, t) => a + (+t.hours || 0), 0);
-  const expiredTotal = Math.round((expiredIncWorked + expiredUpgradeWorked + expiredManual) * 10) / 10;
+  const expiredTotal = Math.round((expiredIncWorked + expiredUpgradeWorked + expiredManual + expiredBh) * 10) / 10;
 
-  const autoToil     = incidentWorked + upgradeWorked;
+  const autoToil     = incidentWorked + upgradeWorked + bhWorked;
   const totalAccrued = autoToil + manualAccrued;
   const balance      = Math.max(totalAccrued - used, 0);
 
@@ -209,11 +250,15 @@ function calcTOILBalance(timesheetEntries, toilEntries, userId, upgradeEntries =
   const decManual = toil
     .filter(t => t.userId === userId && t.type === 'Accrued' && t.status === 'approved' && (t.date || '') >= decStart && (t.date || '') <= decEnd)
     .reduce((a, t) => a + (+t.hours || 0), 0);
-  const decCarryover = Math.round((decInc + decUpg + decManual) * 10) / 10;
+  const decBh = bhCoverList
+    .filter(c => (c.date || '') >= decStart && (c.date || '') <= decEnd)
+    .reduce((a, c) => a + c.hours, 0);
+  const decCarryover = Math.round((decInc + decUpg + decManual + decBh) * 10) / 10;
 
   return {
     cutoff,
     workedOC:       Math.round((incidentWorked + upgradeWorked) * 10) / 10,
+    bhWorked:       Math.round(bhWorked * 10) / 10,
     incidentWorked: Math.round(incidentWorked  * 10) / 10,
     upgradeWorked:  Math.round(upgradeWorked   * 10) / 10,
     autoToil:       Math.round(autoToil        * 10) / 10,
@@ -336,7 +381,7 @@ function EmptyState({ icon, msg, sub }) {
 }
 
 // ── Main export ───────────────────────────────────────────────────────────────
-export default function TOIL({ users, timesheets, toil, setToil, currentUser, isManager, upgrades }) {
+export default function TOIL({ users, timesheets, toil, setToil, currentUser, isManager, upgrades, rota, UK_BANK_HOLIDAYS, holidays }) {
   // Only MBA47 (Meetul Bhundia) may add, edit, or delete any TOIL entry.
   // All other users — including other managers if any — are read-only.
   const canAdmin = currentUser === 'MBA47';
@@ -363,6 +408,10 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
   const [expandCard,   setExpandCard]   = useState(null); // userId
 
   const safeUpgrades = useMemo(() => Array.isArray(upgrades) ? upgrades : [], [upgrades]);
+  const bhCover = useMemo(
+    () => buildBankHolidayCover(users, rota, UK_BANK_HOLIDAYS, holidays),
+    [users, rota, UK_BANK_HOLIDAYS, holidays]
+  );
 
   const visibleUsers = isManager ? users : users.filter(u => u.id === currentUser);
 
@@ -372,9 +421,9 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
   // ── Pre-compute all balances ────────────────────────────────────────────────
   const allBalances = useMemo(() =>
     visibleUsers.map(u => {
-      return { u, b: calcTOILBalance(safeTimesheets[u.id], safeToil, u.id, safeUpgrades) };
+      return { u, b: calcTOILBalance(safeTimesheets[u.id], safeToil, u.id, safeUpgrades, bhCover) };
     }),
-    [visibleUsers, safeTimesheets, safeToil, safeUpgrades]
+    [visibleUsers, safeTimesheets, safeToil, safeUpgrades, bhCover]
   );
 
   // ── Summary stats (manager dashboard) ──────────────────────────────────────
@@ -610,13 +659,14 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
                 {/* Stat row */}
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 0, borderTop: `1px solid ${T.border}` }}>
                   {[
-                    { l: 'Auto (1:1)', v: `${b.autoToil}h`, c: T.accent },
+                    { l: 'Auto (1:1)', v: `${b.autoToil}h`, c: T.accent, sub: b.bhWorked ? `incl. ${b.bhWorked}h BH cover` : null },
                     { l: 'Manual',     v: `${b.manualAccrued}h`, c: '#93c5fd' },
                     { l: 'Used',       v: `${b.used}h`, c: T.amber },
                   ].map((s, i) => (
                     <div key={s.l} style={{ padding: '10px 0', textAlign: 'center', borderRight: i < 2 ? `1px solid ${T.border}` : 'none' }}>
                       <div style={{ fontSize: 9, color: T.textMuted, marginBottom: 4, textTransform: 'uppercase', letterSpacing: '0.4px' }}>{s.l}</div>
                       <div style={{ fontSize: 16, fontWeight: 800, color: s.c, fontFamily: T.mono }}>{s.v}</div>
+                      {s.sub && <div style={{ fontSize: 8, color: T.textMuted, marginTop: 2 }}>{s.sub}</div>}
                     </div>
                   ))}
                 </div>
@@ -1117,7 +1167,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
           {/* Live balance preview */}
           {form.type === 'Used' && form.hours && (() => {
             const uid = form.userId || currentUser;
-            const cur = calcTOILBalance(safeTimesheets[uid], safeToil, uid);
+            const cur = calcTOILBalance(safeTimesheets[uid], safeToil, uid, safeUpgrades, bhCover);
             const after = Math.max(cur.balance - (+form.hours || 0), 0);
             return (
               <div style={{ background: 'rgba(0,194,255,0.07)', border: `1px solid ${T.accentBrd}`, borderRadius: 8, padding: '8px 12px', fontSize: 12, color: '#93c5fd', marginBottom: 4 }}>
