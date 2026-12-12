@@ -486,6 +486,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
           <h1 style={{ margin: 0, fontSize: 24, fontWeight: 800, letterSpacing: '-0.5px' }}>
             TOIL {viewYear}
             {isArchive && <span style={{ marginLeft: 10, verticalAlign: 'middle' }}><Pill label="ARCHIVED · READ-ONLY" color={T.textSec} /></span>}
+            {viewYear > currentYear && <span style={{ marginLeft: 10, verticalAlign: 'middle' }}><Pill label="UPCOMING · OPENING BALANCE PROVISIONAL" color={T.purple} /></span>}
           </h1>
           <div style={{ fontSize: 12, color: T.textMuted, marginTop: 4 }}>1 Jan – 31 Dec {viewYear} · earned 1:1 for hours worked · December carries into {viewYear + 1}</div>
         </div>
@@ -498,10 +499,15 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
 
       {/* Year switch */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 18 }}>
-        <button onClick={() => { setViewYear(currentYear); setShowArchive(false); }}
-          style={{ padding: '7px 16px', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 800, fontFamily: 'inherit', background: !isArchive ? T.accent : T.panel2, color: !isArchive ? '#04121c' : T.textSec, border: `1px solid ${!isArchive ? T.accent : T.border}` }}>
-          TOIL {currentYear}
-        </button>
+        {[currentYear, currentYear + 1].map(y => {
+          const active = viewYear === y;
+          return (
+            <button key={y} onClick={() => { setViewYear(y); setShowArchive(false); }}
+              style={{ padding: '7px 16px', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 800, fontFamily: 'inherit', background: active ? T.accent : T.panel2, color: active ? '#04121c' : T.textSec, border: `1px solid ${active ? T.accent : T.border}` }}>
+              TOIL {y}{y > currentYear && <span style={{ fontSize: 10, fontWeight: 700, marginLeft: 6, opacity: 0.75 }}>NEXT</span>}
+            </button>
+          );
+        })}
         {archiveYears.length > 0 && (
           <button onClick={() => setShowArchive(v => !v)}
             style={{ padding: '7px 14px', borderRadius: 8, cursor: 'pointer', fontSize: 12, fontWeight: 700, fontFamily: 'inherit', background: showArchive || isArchive ? 'rgba(148,163,184,0.14)' : 'transparent', color: T.textSec, border: `1px solid ${T.border}` }}>
@@ -515,6 +521,12 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
           </button>
         ))}
       </div>
+
+      {viewYear > currentYear && (
+        <div style={{ background: 'rgba(167,139,250,0.08)', border: '1px solid rgba(167,139,250,0.3)', borderRadius: 9, padding: '9px 14px', fontSize: 12, color: T.textSec, marginBottom: 16, lineHeight: 1.6 }}>
+          TOIL {viewYear} starts on 1 Jan {viewYear}. The <strong>Carried in</strong> figures are the unused December {viewYear - 1} TOIL so far and stay provisional until 31 Dec {viewYear - 1}. Anything already booked or added with a {viewYear} date shows here.
+        </div>
+      )}
 
       {/* Tabs */}
       <div style={{ display: 'flex', gap: 4, borderBottom: `1px solid ${T.border}`, marginBottom: 20, overflowX: 'auto' }}>
