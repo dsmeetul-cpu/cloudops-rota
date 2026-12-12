@@ -283,6 +283,93 @@ function GlobalOnCallBanner({ weekStart, gocData, onChange, isManager }) {
   );
 }
 
+// ── Complete rota export (CSV) ─────────────────────────────────────────────────
+// Two layouts, both include every layer of a day: primary shift + Holiday /
+// Bank Holiday / TOIL / Upgrade overlays + Global OnCall (WD / WE).
+const SHIFT_LONG = {
+  daily: 'Daily Shift', evening: 'Weekday On-Call', weekend: 'Weekend On-Call', upgrade: 'Upgrade Day',
+  holiday: 'Holiday', bankholiday: 'Bank Holiday', toil: 'TOIL', off: 'Off',
+};
+function csvEsc(v) {
+  const t = v == null ? '' : String(v);
+  return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+}
+function downloadRotaCsv(filename, rows) {
+  const body = '﻿' + rows.map(r => r.map(csvEsc).join(',')).join('\r\n');
+  const blob = new Blob([body], { type: 'text/csv;charset=utf-8;' });
+  const url  = URL.createObjectURL(blob);
+  const a    = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function buildRotaExportRows({ users, rota, holidays, toil, upgrades, bankHolidays, gocData, from, to, mode }) {
+  const dates = [];
+  { const d = new Date(from + 'T12:00:00'); const end = new Date(to + 'T12:00:00');
+    while (d <= end && dates.length < 732) { dates.push(d.toISOString().slice(0, 10)); d.setDate(d.getDate() + 1); } }
+  const DAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const dayName  = ds => DAY[new Date(ds + 'T12:00:00').getDay()];
+  const dayLabel = ds => { const d = new Date(ds + 'T12:00:00'); return `${DAY[d.getDay()]} ${String(d.getDate()).padStart(2, '0')} ${d.toLocaleDateString('en-GB', { month: 'short' })} ${d.getFullYear()}`; };
+  const bhOn = ds => (bankHolidays || []).find(b => b.date === ds);
+  const gocFor = ds => {
+    const d = new Date(ds + 'T12:00:00'); const dow = d.getDay();
+    d.setDate(d.getDate() - (dow === 0 ? 6 : dow - 1));
+    const e = (gocData || {})[d.toISOString().slice(0, 10)];
+    if (!e) return '';
+    const isWE = dow === 0 || dow === 6;
+    const team = isWE ? e.we : e.wd;
+    return team === 'uk' ? `UK Global OC ${isWE ? 'WE' : 'WD'}` : team === 'fr' ? `FR Global OC ${isWE ? 'WE' : 'WD'}` : '';
+  };
+  const cellInfo = (u, ds) => {
+    const st = getOnCallStatus(u, ds);
+    if (st) return { inactive: st.label, abbr: st.label, tokens: [], shiftLong: '', hol: '', bh: '', toilH: '', upg: '' };
+    const hol   = (holidays || []).find(h => h.userId === u.id && ds >= h.start && ds <= h.end);
+    const bh    = bhOn(ds);
+    const upg   = (upgrades || []).find(up => up.date === ds && up.attendees?.includes(u.id));
+    const toilU = (toil || []).find(t => t.userId === u.id && t.type === 'Used' && t.status === 'approved' && t.date === ds);
+    const shift = (rota[u.id] || {})[ds] || 'off';
+    const tokens = [];
+    if (shift !== 'off') tokens.push(SHIFT_ABBR[shift] || shift);
+    if (hol && shift !== 'holiday')                        tokens.push('H');
+    if (bh && shift !== 'bankholiday')                     tokens.push('BH');
+    if (toilU && shift !== 'toil')                         tokens.push(toilU.hours ? `T ${toilU.hours}h` : 'T');
+    if (upg && shift !== 'upgrade')                        tokens.push('UD');
+    return {
+      inactive: '', tokens, abbr: tokens.length ? tokens.join(' + ') : 'Off',
+      shiftLong: SHIFT_LONG[shift] || shift, hol: hol ? 'Holiday' : '', bh: bh ? (bh.title || 'Bank Holiday') : '',
+      toilH: toilU ? (toilU.hours || '') : '', upg: upg ? 'Upgrade' : '', toilFlag: !!toilU,
+    };
+  };
+
+  const out = [['CloudOps Rota', `${from} to ${to}`], ['Generated', new Date().toLocaleString('en-GB')], []];
+
+  if (mode === 'list') {
+    out.push(['Date', 'Day', 'Engineer', 'ID', 'Primary shift', 'Holiday', 'Bank holiday', 'TOIL used (h)', 'Upgrade', 'Not active', 'Global OnCall']);
+    dates.forEach(ds => users.forEach(u => {
+      const c = cellInfo(u, ds);
+      out.push([ds, dayName(ds), u.name, u.id, c.inactive ? '' : c.shiftLong, c.hol, c.bh, c.toilFlag ? (c.toilH || 'yes') : '', c.upg, c.inactive, gocFor(ds)]);
+    }));
+    return out;
+  }
+
+  // grid: one row per engineer, one column per date
+  const keys = ['D', 'WD', 'WE', 'UD', 'H', 'BH', 'T'];
+  out.push(['Engineer', 'ID', ...dates.map(dayLabel), ...keys.map(k => `${k} days`)]);
+  out.push(['Bank holiday', '', ...dates.map(ds => (bhOn(ds) ? (bhOn(ds).title || 'Bank Holiday') : ''))]);
+  out.push(['Global OnCall', '', ...dates.map(gocFor)]);
+  users.forEach(u => {
+    const cnt = Object.fromEntries(keys.map(k => [k, 0]));
+    const cells = dates.map(ds => {
+      const c = cellInfo(u, ds);
+      c.tokens.forEach(t => { const k = t.startsWith('T') ? 'T' : t; if (k in cnt) cnt[k] += 1; });
+      return c.abbr;
+    });
+    out.push([u.name, u.id, ...cells, ...keys.map(k => cnt[k])]);
+  });
+  out.push([], ['Key', 'D = Daily · WD = Weekday On-Call · WE = Weekend On-Call · UD = Upgrade Day · H = Holiday · BH = Bank Holiday · T = TOIL · "+" means more than one applies that day']);
+  return out;
+}
+
 // ── StatCard ─────────────────────────────────────────────────────────────────
 function StatCard({ label, value, sub, accent, icon, onClick }) {
   return (
@@ -726,6 +813,11 @@ function RotaContent({
     }
   };
 
+  const [showExport,      setShowExport]      = useState(false);
+  const [expFrom,         setExpFrom]         = useState('');
+  const [expTo,           setExpTo]           = useState('');
+  const [expMode,         setExpMode]         = useState('grid');
+  const [expInactive,     setExpInactive]     = useState(false);
   const [startDate,       setStartDate]       = useState(() => new Date().toISOString().slice(0, 10));
   const [weeks,           setWeeks]           = useState(4);
   const [generated,       setGenerated]       = useState(true);
@@ -1119,8 +1211,99 @@ function RotaContent({
             {inactiveUsers.length>0 && <span style={{ color:'#f59e0b', marginLeft:8 }}>· {inactiveUsers.length} not on-call yet</span>}
           </div>
         </div>
-        <InstallAppButton />
+        <div style={{ display:'flex', gap:8, alignItems:'center', flexWrap:'wrap' }}>
+          <button
+            onClick={() => {
+              const e = new Date(rangeEndStr + 'T12:00:00'); e.setDate(e.getDate() - 1);
+              setExpFrom(rangeStart); setExpTo(e.toISOString().slice(0, 10)); setShowExport(true);
+            }}
+            style={{ padding:'8px 14px', background:'rgba(16,185,129,0.1)', border:'1px solid rgba(16,185,129,0.28)', borderRadius:8, color:'#34d399', fontSize:12, fontWeight:700, cursor:'pointer' }}>
+            📊 Export rota
+          </button>
+          <InstallAppButton />
+        </div>
       </div>
+
+      {showExport && (() => {
+        const setRange = (a, b) => { setExpFrom(a); setExpTo(b); };
+        const ymd = d => d.toISOString().slice(0, 10);
+        const now = new Date(); now.setHours(12, 0, 0, 0);
+        const monthStart = new Date(now.getFullYear(), now.getMonth(), 1, 12); const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0, 12);
+        const in8w = new Date(now); in8w.setDate(in8w.getDate() + 56);
+        const visEnd = new Date(rangeEndStr + 'T12:00:00'); visEnd.setDate(visEnd.getDate() - 1);
+        const valid = expFrom && expTo && expFrom <= expTo;
+        const dayCount = valid ? Math.round((new Date(expTo + 'T12:00:00') - new Date(expFrom + 'T12:00:00')) / 86400000) + 1 : 0;
+        const pool = users.filter(u => isEmployed(u, expTo || rangeEndStr) && (!u.termination_date || u.termination_date >= (expFrom || rangeStart)));
+        const exportUsers = expInactive ? pool : pool.filter(u => isOnCallActive(u, expTo || rangeEndStr) || isOnCallActive(u, expFrom || rangeStart));
+        const chip = (label, a, b) => (
+          <button key={label} onClick={() => setRange(a, b)}
+            style={{ padding:'5px 10px', background:'rgba(255,255,255,0.05)', border:'1px solid rgba(255,255,255,0.1)', borderRadius:6, color:'#94a3b8', fontSize:11, fontWeight:600, cursor:'pointer' }}>{label}</button>
+        );
+        const inp = { width:'100%', boxSizing:'border-box', padding:'8px 10px', background:'rgba(255,255,255,0.05)', border:'1px solid rgba(255,255,255,0.1)', borderRadius:8, color:'#e2e8f0', fontSize:13 };
+        const lab = { fontSize:10.5, color:'#64748b', fontWeight:700, textTransform:'uppercase', letterSpacing:'0.6px', marginBottom:5 };
+        return (
+          <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.7)', zIndex:9999, display:'flex', alignItems:'center', justifyContent:'center', padding:16 }}
+            onClick={e => { if (e.target === e.currentTarget) setShowExport(false); }}>
+            <div style={{ background:'#0c1628', border:'1px solid rgba(255,255,255,0.15)', borderRadius:14, padding:'22px 24px', width:'100%', maxWidth:500, maxHeight:'92vh', overflowY:'auto' }}>
+              <div style={{ display:'flex', justifyContent:'space-between', alignItems:'flex-start', marginBottom:16 }}>
+                <div>
+                  <div style={{ fontSize:17, fontWeight:700, color:'#e2e8f0' }}>Export complete rota</div>
+                  <div style={{ fontSize:12, color:'#64748b', marginTop:3 }}>CSV — opens in Excel or Google Sheets</div>
+                </div>
+                <button onClick={() => setShowExport(false)} style={{ background:'rgba(255,255,255,0.06)', border:'1px solid rgba(255,255,255,0.1)', borderRadius:6, color:'#94a3b8', cursor:'pointer', width:28, height:28 }}>✕</button>
+              </div>
+
+              <div style={lab}>Date range</div>
+              <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:10, marginBottom:8 }}>
+                <input type="date" value={expFrom} onChange={e => setExpFrom(e.target.value)} style={inp} />
+                <input type="date" value={expTo}   onChange={e => setExpTo(e.target.value)}   style={inp} />
+              </div>
+              <div style={{ display:'flex', gap:6, flexWrap:'wrap', marginBottom:16 }}>
+                {chip('Visible weeks', rangeStart, ymd(visEnd))}
+                {chip('This month', ymd(monthStart), ymd(monthEnd))}
+                {chip('Next 8 weeks', ymd(now), ymd(in8w))}
+                {chip(`Year ${now.getFullYear()}`, `${now.getFullYear()}-01-01`, `${now.getFullYear()}-12-31`)}
+              </div>
+
+              <div style={lab}>Layout</div>
+              <div style={{ display:'flex', flexDirection:'column', gap:8, marginBottom:16 }}>
+                {[
+                  ['grid', 'Grid', 'One row per engineer, one column per day (like the rota screen), with Bank Holiday and Global OnCall rows and shift totals.'],
+                  ['list', 'Detailed list', 'One row per engineer per day with separate columns for shift, holiday, bank holiday, TOIL, upgrade and Global OnCall — best for filtering.'],
+                ].map(([v, h, d]) => (
+                  <div key={v} onClick={() => setExpMode(v)}
+                    style={{ padding:'10px 12px', borderRadius:9, cursor:'pointer', background: expMode===v ? 'rgba(0,194,255,0.09)' : 'rgba(255,255,255,0.03)', border:`1.5px solid ${expMode===v ? 'rgba(0,194,255,0.4)' : 'rgba(255,255,255,0.08)'}` }}>
+                    <div style={{ fontSize:13, fontWeight:700, color: expMode===v ? '#00c2ff' : '#cbd5e1' }}>{h}</div>
+                    <div style={{ fontSize:11.5, color:'#64748b', marginTop:2, lineHeight:1.45 }}>{d}</div>
+                  </div>
+                ))}
+              </div>
+
+              <label style={{ display:'flex', alignItems:'center', gap:8, fontSize:12, color:'#94a3b8', marginBottom:16, cursor:'pointer' }}>
+                <input type="checkbox" checked={expInactive} onChange={e => setExpInactive(e.target.checked)} />
+                Include engineers who are not on-call yet
+              </label>
+
+              <div style={{ fontSize:11.5, color:'#64748b', marginBottom:14 }}>
+                {valid ? `${exportUsers.length} engineer${exportUsers.length!==1?'s':''} · ${dayCount} day${dayCount!==1?'s':''}${dayCount>732?' (capped at 732 days)':''}` : 'Pick a valid date range'}
+              </div>
+
+              <div style={{ display:'flex', gap:8, justifyContent:'flex-end' }}>
+                <button onClick={() => setShowExport(false)} style={{ padding:'8px 16px', background:'transparent', border:'1px solid rgba(255,255,255,0.1)', borderRadius:8, color:'#94a3b8', cursor:'pointer', fontSize:13 }}>Cancel</button>
+                <button disabled={!valid || exportUsers.length === 0}
+                  onClick={() => {
+                    const rows = buildRotaExportRows({ users: exportUsers, rota, holidays, toil, upgrades, bankHolidays: UK_BANK_HOLIDAYS, gocData, from: expFrom, to: expTo, mode: expMode });
+                    downloadRotaCsv(`rota_${expFrom}_to_${expTo}_${expMode}.csv`, rows);
+                    setShowExport(false);
+                  }}
+                  style={{ padding:'8px 20px', background:'#00c2ff', color:'#04121c', border:'none', borderRadius:8, fontWeight:800, fontSize:13, cursor: valid ? 'pointer' : 'not-allowed', opacity: valid && exportUsers.length ? 1 : 0.45 }}>
+                  ⬇ Download CSV
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       <ReadinessBanner users={users} startDate={startDate} weeks={weeks} />
       {isManager && (
