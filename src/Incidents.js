@@ -184,6 +184,51 @@ function detectIncidentType(startTime) {
   return { isOnCall: onCall, reason };
 }
 
+// ── OnCall time clipping for payroll / TOIL ────────────────────────────────
+// Only time that falls INSIDE the OnCall window earns payroll / TOIL:
+//   Mon–Fri 18:00 → 09:00, all day Sat & Sun, all day on weekday bank holidays.
+// Any part of an incident that falls in standard hours (Mon–Fri 09:00–18:00)
+// is Daily work and is NOT counted, even if the incident was logged as OnCall.
+const MINS_PER_DAY = 1440;
+
+// 'YYYY-MM-DD[T ]HH:MM' → absolute minutes (timezone-free). Returns null if unparseable.
+function absMins(str) {
+  if (!str) return null;
+  const m = String(str).match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?/);
+  if (!m) return null;
+  return Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0)) / 60000;
+}
+
+// OnCall windows (absolute minutes) overlapping [fromAbs, toAbs]
+function onCallSegments(fromAbs, toAbs, bhSet) {
+  const segs = [];
+  const firstDay = Math.floor(fromAbs / MINS_PER_DAY) - 1;
+  const lastDay  = Math.floor(toAbs   / MINS_PER_DAY) + 1;
+  for (let d = firstDay; d <= lastDay; d++) {
+    const base = d * MINS_PER_DAY;
+    const dt   = new Date(base * 60000);
+    const dow  = dt.getUTCDay();
+    const ds   = dt.toISOString().slice(0, 10);
+    if (dow === 0 || dow === 6 || (bhSet && bhSet.has(ds))) {
+      segs.push([base, base + MINS_PER_DAY]);
+    } else {
+      segs.push([base, base + 9 * 60]);                 // 00:00–09:00
+      segs.push([base + 18 * 60, base + MINS_PER_DAY]); // 18:00–24:00
+    }
+  }
+  return segs;
+}
+
+// Parts of [start, end] that lie inside the OnCall window
+function clipToOnCall([start, end], bhSet) {
+  const out = [];
+  onCallSegments(start, end, bhSet).forEach(([a, b]) => {
+    const x = Math.max(start, a), y = Math.min(end, b);
+    if (y > x) out.push([x, y]);
+  });
+  return out;
+}
+
 function fmtUTC(v){
   if (!v) return '';
   const d = new Date(v);
@@ -2200,7 +2245,7 @@ export default function Incidents({
   driveToken, addLog,
   timesheets, setTimesheets,
   initialFilter, onConsumeInitialFilter,
-  wiki,
+  wiki, UK_BANK_HOLIDAYS,
 }){
   // Top-level tab: 'dashboard' | 'log' | 'search'
   const [pageView, setPageView] = useState('dashboard');
@@ -2225,6 +2270,11 @@ export default function Incidents({
 
   const safe = Array.isArray(incidents) ? incidents : [];
 
+  const bhSet = useMemo(
+    () => new Set((Array.isArray(UK_BANK_HOLIDAYS) ? UK_BANK_HOLIDAYS : []).map(b => b.date)),
+    [UK_BANK_HOLIDAYS]
+  );
+
   // ── Sync incident hours → timesheets (Payroll reads these) ─────────────
   //
   // Overlapping incidents on the same date for the same person are merged
@@ -2243,32 +2293,27 @@ export default function Incidents({
   useEffect(() => {
     if (typeof setTimesheets !== 'function') return;
 
-    // Parse "HH:MM" or ISO datetime string → minutes since midnight (0–1439).
-    // Returns null if unparseable.
-    const toMins = (t) => {
-      if (!t) return null;
-      const part = t.includes('T') ? t.split('T')[1].slice(0, 5) : t.slice(0, 5);
-      const [h, m] = part.split(':').map(Number);
-      if (isNaN(h) || isNaN(m)) return null;
-      return h * 60 + m;
-    };
-
-    // Build [startMins, endMins] for an incident on a given date.
-    // endMins may be > 1440 for overnight spans.
-    // Falls back to [null, null] when time fields are absent.
-    const incInterval = (inc) => {
-      const s = toMins(inc.startTime);
-      const e = toMins(inc.endTime);
-      if (s === null) return null;
-      if (e === null) {
-        // No end time — use hours field to derive end
-        const hrs = Number(inc.hours) || 0;
-        if (hrs <= 0) return null;
-        const endRaw = s + hrs * 60;
-        return [s, endRaw];
+    // Absolute-minute interval for an incident, CLIPPED to the OnCall window.
+    // Returns an array of [start, end] pieces (possibly empty when the whole
+    // incident fell in standard hours), or null when there are no usable times
+    // (then the logged `hours` figure is used as-is).
+    const incIntervals = (inc) => {
+      const hrs = Number(inc.hours) || 0;
+      let s = absMins(inc.startTime);
+      if (s === null) {
+        // legacy "HH:MM" start — anchor to the incident date
+        const m = String(inc.startTime || '').match(/^(\d{2}):(\d{2})/);
+        const base = absMins(inc.date);
+        if (!m || base === null) return null;
+        s = base + (+m[1]) * 60 + (+m[2]);
       }
-      // Handle overnight: if end <= start, end is next-day
-      return [s, e <= s ? e + 1440 : e];
+      let e = absMins(inc.endTime);
+      if (e === null || e <= s) {
+        // no usable end time — derive from the hours field
+        if (hrs <= 0) return null;
+        e = s + hrs * 60;
+      }
+      return clipToOnCall([s, e], bhSet);
     };
 
     // Merge a list of [start, end] intervals into union spans.
@@ -2300,21 +2345,21 @@ export default function Incidents({
       // Collect per-person per-date incident lists
       // rawByUser[uid][date] = [ { hrs, interval } ]
       const rawByUser = {};
-      const addToUser = (uid, date, hrs, interval) => {
-        ((rawByUser[uid] ||= {})[date] ||= []).push({ hrs, interval });
+      const addToUser = (uid, date, hrs, pieces) => {
+        ((rawByUser[uid] ||= {})[date] ||= []).push({ hrs, pieces });
       };
 
       safe.forEach(inc => {
         if (inc.isDaily) return;
         const hrs = Number(inc.hours) || 0;
         if (hrs <= 0 || !inc.date) return;
-        const interval = incInterval(inc); // [startMins, endMins] or null
+        const pieces = incIntervals(inc); // OnCall-only [start,end] pieces, or null if untimed
         const people = [
           inc.assigned_to,
           ...((Array.isArray(inc.co_responders) ? inc.co_responders : [])
             .filter(uid => uid && uid !== inc.assigned_to)),
         ].filter(Boolean);
-        people.forEach(uid => addToUser(uid, inc.date, hrs, interval));
+        people.forEach(uid => addToUser(uid, inc.date, hrs, pieces));
       });
 
       // Convert rawByUser → wanted rows with merged hours
@@ -2324,31 +2369,14 @@ export default function Incidents({
           const dow = new Date(date + 'T12:00:00').getDay();
           const isWeekend = dow === 0 || dow === 6;
 
-          // Split entries into those with time intervals and those without
-          const withTime    = entries.filter(e => e.interval !== null);
-          const withoutTime = entries.filter(e => e.interval === null);
-
-          let mergedHrs = 0;
-
-          if (withTime.length > 0) {
-            // Merge all timed intervals → unique minutes → hours
-            const totalMins = mergeIntervals(withTime.map(e => e.interval));
-            mergedHrs += totalMins / 60;
-          }
-
-          if (withoutTime.length > 0) {
-            // No time info: can't de-overlap, so take the max hours logged
-            // across un-timed incidents (conservative: avoids double-counting
-            // while not discarding genuine separate incidents with no times).
-            const maxUntimed = Math.max(...withoutTime.map(e => e.hrs));
-            // Only add if it exceeds what timed intervals already cover
-            mergedHrs = Math.max(mergedHrs, mergedHrs + 0, maxUntimed);
-            // If we also have timed intervals, take whichever is larger
-            if (withTime.length > 0) {
-              const timedHrs = mergeIntervals(withTime.map(e => e.interval)) / 60;
-              mergedHrs = Math.max(timedHrs, maxUntimed);
-            }
-          }
+          // Timed incidents: union of their OnCall-only pieces (overlaps counted once,
+          // standard-hours time already removed). Untimed incidents have no times to
+          // clip or overlap, so take the largest logged figure (never summed).
+          const timed   = entries.filter(e => e.pieces !== null);
+          const untimed = entries.filter(e => e.pieces === null);
+          const timedHrs   = mergeIntervals(timed.flatMap(e => e.pieces)) / 60;
+          const untimedHrs = untimed.length ? Math.max(...untimed.map(e => e.hrs)) : 0;
+          let mergedHrs = Math.max(timedHrs, untimedHrs);
 
           mergedHrs = Math.round(mergedHrs * 100) / 100; // 2dp
           if (mergedHrs <= 0) return;
@@ -2377,7 +2405,7 @@ export default function Incidents({
       });
       return changed ? next : prev;
     });
-  }, [safe, setTimesheets]);
+  }, [safe, setTimesheets, bhSet]);
 
   const toast = (msg) => {
     setNotify(msg);
