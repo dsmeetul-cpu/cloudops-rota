@@ -154,6 +154,29 @@ function summariseYear(ev, year, depth = 0) {
   return { year, carryIn: r1(carryIn), incidents, upgrades, bh, manual, earned, used, available, balance, overUsed, pending, decEarned, carryOut, bookable: r1(Math.max(balance - pending, 0)) };
 }
 
+// Flags possible duplicates on a ledger:
+//  • exact  — same date, same type (earned/used), same source and same hours, more than once
+//  • auto   — a MANUAL accrual with the same date and hours as an automatic entry
+//             (incident / upgrade / bank holiday cover) i.e. the same TOIL added twice
+function markDuplicates(lines) {
+  const groups = {};
+  lines.forEach(l => {
+    if (l.key === 'carry') return;
+    const k = `${l.date}|${l.used > 0 ? 'U' : 'E'}|${l.source}|${r1(l.earn || l.used)}`;
+    (groups[k] = groups[k] || []).push(l);
+  });
+  Object.values(groups).forEach(g => {
+    if (g.length > 1) g.forEach((l, i) => { l.dup = { type: 'exact', n: g.length, extra: i > 0 }; });
+  });
+  const auto = new Set(lines
+    .filter(l => l.key !== 'carry' && l.counted && l.earn > 0 && l.source !== 'Manual accrual')
+    .map(l => `${l.date}|${r1(l.earn)}`));
+  lines.forEach(l => {
+    if (!l.dup && l.source === 'Manual accrual' && l.earn > 0 && auto.has(`${l.date}|${r1(l.earn)}`)) l.dup = { type: 'auto', n: 2, extra: true };
+  });
+  return lines;
+}
+
 // 3) Ledger for one year: every line, with running balance on counted lines only.
 function buildLedger(ev, year) {
   const s = summariseYear(ev, year);
@@ -166,6 +189,7 @@ function buildLedger(ev, year) {
       key: e.id + ':' + i, date: e.date, source: e.source, reason: e.reason, approvedBy: e.approvedBy, rejectReason: e.rejectReason,
       earn: e.kind === 'earn' ? e.hours : 0, used: e.kind === 'used' ? e.hours : 0, status: e.status, counted: e.counted, superseded: !!e.superseded, entryId: e.id,
     }));
+  markDuplicates(lines);
   let run = 0;
   lines.forEach(l => { if (l.counted) run = r1(run + l.earn - l.used); l.running = run; });
   return { summary: s, lines };
@@ -305,6 +329,10 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
   const [ledgerType,   setLedgerType]   = useState('all');
   const [ledgerStatus, setLedgerStatus] = useState('all');
   const [ledgerSource, setLedgerSource] = useState('all');
+  const [ledgerMonth,  setLedgerMonth]  = useState('all');
+  const [ledgerSort,   setLedgerSort]   = useState('date_asc');
+  const [ledgerSearch, setLedgerSearch] = useState('');
+  const [ledgerDupOnly, setLedgerDupOnly] = useState(false);
   const [monthMetric,  setMonthMetric]  = useState('earned');
   const [monthSource,  setMonthSource]  = useState('all');
   const [showModal,    setShowModal]    = useState(false);
@@ -330,7 +358,10 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
     return ys;
   }, [visibleUsers, eventsByUser, currentYear]);
 
-  const rows = useMemo(() => visibleUsers.map(u => ({ u, s: summariseYear(eventsByUser[u.id] || [], viewYear) })), [visibleUsers, eventsByUser, viewYear]);
+  const rows = useMemo(() => visibleUsers.map(u => ({
+    u, s: summariseYear(eventsByUser[u.id] || [], viewYear),
+    dups: buildLedger(eventsByUser[u.id] || [], viewYear).lines.filter(l => l.dup && l.dup.extra).length,
+  })), [visibleUsers, eventsByUser, viewYear]);
   const totals = useMemo(() => rows.reduce((a, { s }) => ({
     earned: a.earned + s.earned, used: a.used + s.used, balance: a.balance + s.balance, pending: a.pending + s.pending,
   }), { earned: 0, used: 0, balance: 0, pending: 0 }), [rows]);
@@ -338,10 +369,30 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
   const activeLedgerUser = ledgerUser || (visibleUsers[0] && visibleUsers[0].id) || '';
   const ledgerU = safeUsers.find(u => u.id === activeLedgerUser);
   const ledger  = useMemo(() => buildLedger(eventsByUser[activeLedgerUser] || [], viewYear), [eventsByUser, activeLedgerUser, viewYear]);
-  const ledgerLines = ledger.lines.filter(l =>
-    (ledgerType === 'all' || (ledgerType === 'earn' ? l.earn > 0 : l.used > 0)) &&
-    (ledgerStatus === 'all' || l.status === ledgerStatus) &&
-    (ledgerSource === 'all' || l.source === ledgerSource));
+  const dupLines   = ledger.lines.filter(l => l.dup);
+  const dupExtraH  = r1(dupLines.filter(l => l.dup.extra && l.counted).reduce((a, l) => a + l.earn + l.used, 0));
+  const ledgerLines = (() => {
+    const q = ledgerSearch.trim().toLowerCase();
+    const f = ledger.lines.filter(l =>
+      (ledgerType === 'all' || (ledgerType === 'earn' ? l.earn > 0 : l.used > 0)) &&
+      (ledgerStatus === 'all' || l.status === ledgerStatus) &&
+      (ledgerSource === 'all' || l.source === ledgerSource) &&
+      (ledgerMonth === 'all' || (l.date || '').slice(5, 7) === ledgerMonth) &&
+      (!ledgerDupOnly || l.dup) &&
+      (!q || `${l.source} ${l.reason || ''} ${l.date}`.toLowerCase().includes(q)));
+    const hrs = l => l.earn || l.used;
+    const cmps = {
+      date_desc:  (a, b) => (b.date || '').localeCompare(a.date || ''),
+      hours_desc: (a, b) => hrs(b) - hrs(a),
+      hours_asc:  (a, b) => hrs(a) - hrs(b),
+      source:     (a, b) => a.source.localeCompare(b.source) || (a.date || '').localeCompare(b.date || ''),
+      status:     (a, b) => (a.counted === b.counted ? 0 : a.counted ? -1 : 1) || (a.date || '').localeCompare(b.date || ''),
+      dup:        (a, b) => (b.dup ? 1 : 0) - (a.dup ? 1 : 0) || (a.date || '').localeCompare(b.date || ''),
+    };
+    return cmps[ledgerSort] ? [...f].sort(cmps[ledgerSort]) : f; // date_asc = chronological (as built)
+  })();
+  const anyLedgerFilter = ledgerType !== 'all' || ledgerStatus !== 'all' || ledgerSource !== 'all' || ledgerMonth !== 'all' || ledgerDupOnly || ledgerSearch !== '' || ledgerSort !== 'date_asc';
+  const clearLedgerFilters = () => { setLedgerType('all'); setLedgerStatus('all'); setLedgerSource('all'); setLedgerMonth('all'); setLedgerDupOnly(false); setLedgerSearch(''); setLedgerSort('date_asc'); };
 
   const pendingRequests = safeToil.filter(t => t.status === 'pending');
   const myRequests      = safeToil.filter(t => t.userId === currentUser);
@@ -351,10 +402,11 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
   const ledgerCsvRows = (u, year) => {
     const { summary: s, lines } = buildLedger(eventsByUser[u.id] || [], year);
     const out = [[`TOIL ${year}`, u.name, u.id], []];
-    out.push(['Date', 'Type', 'Source', 'Reason / note', 'Earned (h)', 'Used (h)', 'Balance after (h)', 'Status', 'Approved by']);
+    out.push(['Date', 'Type', 'Source', 'Reason / note', 'Earned (h)', 'Used (h)', 'Balance after (h)', 'Status', 'Approved by', 'Duplicate flag']);
     lines.forEach(l => out.push([
       l.date, l.used > 0 ? 'Used' : 'Earned', l.source, l.reason || l.rejectReason || '',
       l.earn || '', l.used || '', l.counted ? l.running : '', l.counted ? 'Counted' : (l.superseded ? 'Replaced by automatic bank holiday rule' : (l.status || '')), nameOf(l.approvedBy),
+      l.dup ? (l.dup.type === 'auto' ? 'Same as automatic entry' : `Duplicate x${l.dup.n}`) : '',
     ]));
     out.push([], ['Carried in (h)', s.carryIn], ['Earned (h)', s.earned], ['Used (h)', s.used], ['Balance (h)', s.balance], ['Pending bookings (h)', s.pending]);
     return out;
@@ -414,7 +466,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
   };
   const deleteEntry = id => { if (window.confirm('Delete this TOIL entry?')) setToil(safeToil.filter(t => t.id !== id)); };
 
-  const goLedger = uid => { setLedgerUser(uid); setTab('ledger'); };
+  const goLedger = (uid, dupOnly = false) => { setLedgerUser(uid); setLedgerDupOnly(dupOnly); setTab('ledger'); };
   const tabs = [
     ['balances', 'Balances'],
     ['monthly',  'Monthly'],
@@ -499,12 +551,13 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
                     <th style={{ ...TH, color: T.amber }}>Used</th>
                     <th style={{ ...TH, color: T.accent }}>Balance</th>
                     <th style={TH}>Pending</th>
+                    <th style={TH}>Flags</th>
                     <th style={TH}></th>
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.length === 0 && <tr><td colSpan={11} style={{ ...TD, textAlign: 'center', color: T.textMuted }}>No engineers to show</td></tr>}
-                  {rows.map(({ u, s }) => (
+                  {rows.length === 0 && <tr><td colSpan={12} style={{ ...TD, textAlign: 'center', color: T.textMuted }}>No engineers to show</td></tr>}
+                  {rows.map(({ u, s, dups }) => (
                     <tr key={u.id} style={{ borderBottom: `1px solid ${T.border}` }}>
                       <td style={{ ...TD, textAlign: 'left', fontFamily: 'inherit' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -526,6 +579,12 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
                       </td>
                       <td style={{ ...TD, color: balColor(s.balance), fontWeight: 800, fontSize: 14 }}>{fmtH(s.balance)}</td>
                       <td style={{ ...TD, color: s.pending ? T.purple : T.textMuted }}>{s.pending ? fmtH(s.pending) : '—'}</td>
+                      <td style={TD}>
+                        {dups > 0
+                          ? <button onClick={() => goLedger(u.id, true)} title="Open the ledger showing only the duplicates"
+                              style={{ background: 'rgba(245,158,11,0.15)', border: '1px solid rgba(245,158,11,0.45)', color: '#fcd34d', borderRadius: 999, padding: '2px 10px', fontSize: 11, fontWeight: 700, cursor: 'pointer', fontFamily: 'inherit' }}>⚠ {dups} duplicate{dups !== 1 ? 's' : ''}</button>
+                          : <span style={{ color: T.textMuted }}>—</span>}
+                      </td>
                       <td style={{ ...TD }}>
                         <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
                           <Btn onClick={() => goLedger(u.id)}>Ledger</Btn>
@@ -726,6 +785,25 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
             <select value={ledgerStatus} onChange={e => setLedgerStatus(e.target.value)} style={{ ...IS, width: 140 }}>
               <option value="all">All statuses</option><option value="approved">Approved</option><option value="pending">Pending</option><option value="rejected">Rejected</option>
             </select>
+            <select value={ledgerMonth} onChange={e => setLedgerMonth(e.target.value)} style={{ ...IS, width: 130 }}>
+              <option value="all">All months</option>
+              {['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'].map((m, i) => <option key={m} value={String(i + 1).padStart(2, '0')}>{m}</option>)}
+            </select>
+            <select value={ledgerSort} onChange={e => setLedgerSort(e.target.value)} style={{ ...IS, width: 190 }}>
+              <option value="date_asc">Sort: date, oldest first</option>
+              <option value="date_desc">Sort: date, newest first</option>
+              <option value="hours_desc">Sort: hours, high to low</option>
+              <option value="hours_asc">Sort: hours, low to high</option>
+              <option value="source">Sort: source</option>
+              <option value="status">Sort: counted first</option>
+              <option value="dup">Sort: duplicates first</option>
+            </select>
+            <input type="text" value={ledgerSearch} onChange={e => setLedgerSearch(e.target.value)} placeholder="Search reason / source…" style={{ ...IS, width: 190 }} />
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: ledgerDupOnly ? T.amber : T.textSec, cursor: 'pointer', fontWeight: 700 }}>
+              <input type="checkbox" checked={ledgerDupOnly} onChange={e => setLedgerDupOnly(e.target.checked)} />
+              ⚠ Duplicates only{dupLines.length ? ` (${dupLines.length})` : ''}
+            </label>
+            {anyLedgerFilter && <Btn onClick={clearLedgerFilters}>✕ Clear filters</Btn>}
             <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
               {ledgerU && <Btn kind="primary" onClick={() => exportUser(ledgerU, viewYear)}>⬇ Export TOIL {viewYear}</Btn>}
               {ledgerU && <Btn onClick={() => exportUser(ledgerU, 'all')}>⬇ Export all years</Btn>}
@@ -755,6 +833,16 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
             </>
           )}
 
+          {dupLines.length > 0 && (
+            <div style={{ background: 'rgba(245,158,11,0.1)', border: '1px solid rgba(245,158,11,0.4)', borderRadius: 9, padding: '10px 14px', fontSize: 12.5, color: '#fcd34d', marginBottom: 14, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', lineHeight: 1.5 }}>
+              <span>⚠ <strong>{dupLines.filter(l => l.dup.extra).length} possible duplicate{dupLines.filter(l => l.dup.extra).length !== 1 ? 's' : ''}</strong> in TOIL {viewYear}
+                {dupExtraH > 0 && <> — up to <strong>{fmtH(dupExtraH)}</strong> may be counted twice</>}. Highlighted rows have the same date, type, source and hours{dupLines.some(l => l.dup.type === 'auto') ? ', or a manual accrual that matches an automatic entry' : ''}.</span>
+              <button onClick={() => setLedgerDupOnly(v => !v)} style={{ marginLeft: 'auto', padding: '5px 12px', background: 'rgba(245,158,11,0.18)', border: '1px solid rgba(245,158,11,0.45)', borderRadius: 7, color: '#fcd34d', fontWeight: 700, fontSize: 12, cursor: 'pointer', fontFamily: 'inherit' }}>
+                {ledgerDupOnly ? 'Show all rows' : 'Show duplicates only'}
+              </button>
+            </div>
+          )}
+
           {ledgerLines.length === 0
             ? <Empty icon="🗂" msg="No entries" sub="Nothing matches these filters for this year." />
             : (
@@ -778,9 +866,12 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
                         const sc = l.status === 'approved' ? T.green : l.status === 'rejected' ? T.red : T.amber;
                         const editable = canAdmin && !isArchive && !!l.entryId && safeToil.some(t => t.id === l.entryId);
                         return (
-                          <tr key={l.key} style={{ borderBottom: `1px solid ${T.border}`, opacity: l.counted ? 1 : 0.6 }}>
+                          <tr key={l.key} style={{ borderBottom: `1px solid ${T.border}`, opacity: l.counted ? 1 : 0.6, background: l.dup ? 'rgba(245,158,11,0.12)' : 'transparent', boxShadow: l.dup ? `inset 3px 0 0 ${T.amber}` : 'none' }}>
                             <td style={{ ...TD, textAlign: 'left', color: T.textSec }}>{fmtDate(l.date)}</td>
-                            <td style={{ ...TD, textAlign: 'left', fontFamily: 'inherit', fontSize: 12.5 }}>{l.source}</td>
+                            <td style={{ ...TD, textAlign: 'left', fontFamily: 'inherit', fontSize: 12.5 }}>
+                              {l.source}
+                              {l.dup && <div style={{ marginTop: 3 }}><Pill label={l.dup.type === 'auto' ? '⚠ Same as automatic entry' : `⚠ Duplicate ×${l.dup.n}`} color={T.amber} /></div>}
+                            </td>
                             <td style={{ ...TD, textAlign: 'left', fontFamily: 'inherit', fontSize: 12, color: T.textMuted, whiteSpace: 'normal', maxWidth: 260 }}>{l.reason || l.rejectReason || ''}</td>
                             <td style={{ ...TD, color: l.earn ? T.green : T.textMuted }}>{l.earn ? `+${r1(l.earn)}h` : '—'}</td>
                             <td style={{ ...TD, color: l.used ? T.amber : T.textMuted }}>{l.used ? `−${r1(l.used)}h` : '—'}</td>
