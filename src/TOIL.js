@@ -721,6 +721,33 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
                       📤 {b.used}h used
                     </div>
 
+                    {/* Balance check: every Used entry and whether it was counted */}
+                    {(() => {
+                      const mine = safeToil.filter(t => t.userId === u.id && t.type === 'Used');
+                      if (mine.length === 0) return null;
+                      const prevDec = d => (d || '') >= `${b.year - 1}-12-01` && (d || '') <= `${b.year - 1}-12-31`;
+                      const why = t => {
+                        if (t.status !== 'approved') return `not counted — ${t.status || 'no status'}`;
+                        if (!t.date) return 'not counted — no date';
+                        if ((t.date || '').startsWith(String(b.year))) return 'counted';
+                        if (prevDec(t.date)) return `taken from Dec ${b.year - 1} carry-in`;
+                        return `not counted — dated outside ${b.year}`;
+                      };
+                      return (
+                        <div style={{ margin: '8px 0 4px', padding: '6px 10px', background: 'rgba(255,255,255,0.03)', borderRadius: 6 }}>
+                          <div style={{ fontSize: 9, color: T.textMuted, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.4px', marginBottom: 4 }}>Used entries</div>
+                          {[...mine].sort((a, c) => (c.date || '').localeCompare(a.date || '')).map(t => {
+                            const w = why(t); const ok = w === 'counted' || w.startsWith('taken');
+                            return (
+                              <div key={t.id} style={{ fontSize: 10, fontFamily: T.mono, color: ok ? T.textSec : T.amber, marginBottom: 2 }}>
+                                {t.date || 'no date'} · {+t.hours || 0}h — {w}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
+
                     {/* Dec carryover */}
                     {b.carryIn > 0 && (
                       <div style={{ fontSize: 12, color: '#a78bfa', marginBottom: 3, fontFamily: T.mono }}>
