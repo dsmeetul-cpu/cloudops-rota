@@ -7,6 +7,7 @@
 //     Standby / on-call waiting time earns nothing (it is not working time under UK WTR).
 //  2. Covering a weekday Bank Holiday on call gives back the standard day: 9h (09:00-18:00).
 //  3. Manual 'Accrued' entries only count once APPROVED. Pending / rejected never count.
+//     Exception: a manual entry added for a bank holiday is replaced by rule 2 (no double count).
 //  4. TOIL runs per calendar year (TOIL 2026, TOIL 2027 …). Used TOIL is taken from the
 //     OLDEST hours first, so only unused DECEMBER-earned TOIL carries into the next year.
 //     Anything else unused at 31 Dec expires and the year is archived.
@@ -87,7 +88,14 @@ function buildBankHolidayCover(users, rota, bankHolidays, holidays) {
 
 // ── Calculation engine ────────────────────────────────────────────────────────
 // 1) Turn every source into dated events for one engineer.
-function buildEvents(timesheetRows, toilAll, upgradeEntries, bhAll, userId) {
+// A MANUAL accrual that was added for a bank holiday (its date is a bank holiday, or its
+// reason/note mentions one) is replaced by the automatic bank holiday rule — but only once
+// the automatic rule is actually running (rota + bank holiday list supplied), so nothing is lost.
+function isBankHolidayManual(t, bhDates) {
+  if (!t || t.type === 'Used') return false;
+  return bhDates.has(t.date) || /bank\s*hol|\bBH\b/i.test(`${t.reason || ''} ${t.note || ''}`);
+}
+function buildEvents(timesheetRows, toilAll, upgradeEntries, bhAll, userId, bhDates = new Set(), autoBhActive = false) {
   const ev = [];
   (Array.isArray(timesheetRows) ? timesheetRows : []).forEach(t => {
     if (!t.week || !String(t.week).startsWith('INC') || !t.date) return;
@@ -104,11 +112,13 @@ function buildEvents(timesheetRows, toilAll, upgradeEntries, bhAll, userId) {
   );
   (Array.isArray(toilAll) ? toilAll : []).filter(t => t.userId === userId).forEach(t => {
     const isUsed = t.type === 'Used';
+    const superseded = autoBhActive && isBankHolidayManual(t, bhDates);
     ev.push({
       id: t.id, date: t.date || '', kind: isUsed ? 'used' : 'earn',
       source: isUsed ? 'TOIL taken' : 'Manual accrual',
       hours: +t.hours || 0, status: t.status || 'pending',
-      counted: t.status === 'approved' && !!t.date,
+      counted: t.status === 'approved' && !!t.date && !superseded,
+      superseded,
       reason: t.reason || t.note || '', approvedBy: t.approvedBy || '', rejectReason: t.rejectReason || '',
     });
   });
@@ -153,7 +163,7 @@ function buildLedger(ev, year) {
     .sort((a, b) => a.date.localeCompare(b.date) || (a.kind === 'earn' ? -1 : 1))
     .forEach((e, i) => lines.push({
       key: e.id + ':' + i, date: e.date, source: e.source, reason: e.reason, approvedBy: e.approvedBy, rejectReason: e.rejectReason,
-      earn: e.kind === 'earn' ? e.hours : 0, used: e.kind === 'used' ? e.hours : 0, status: e.status, counted: e.counted, entryId: e.id,
+      earn: e.kind === 'earn' ? e.hours : 0, used: e.kind === 'used' ? e.hours : 0, status: e.status, counted: e.counted, superseded: !!e.superseded, entryId: e.id,
     }));
   let run = 0;
   lines.forEach(l => { if (l.counted) run = r1(run + l.earn - l.used); l.running = run; });
@@ -282,6 +292,9 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
   const safeUpgrades   = useMemo(() => (Array.isArray(upgrades) ? upgrades : []), [upgrades]);
   const bhCover        = useMemo(() => buildBankHolidayCover(safeUsers, rota, UK_BANK_HOLIDAYS, holidays), [safeUsers, rota, UK_BANK_HOLIDAYS, holidays]);
 
+  const bhDates      = useMemo(() => new Set((Array.isArray(UK_BANK_HOLIDAYS) ? UK_BANK_HOLIDAYS : []).map(b => b.date)), [UK_BANK_HOLIDAYS]);
+  const autoBhActive = !!rota && Array.isArray(UK_BANK_HOLIDAYS);
+
   const visibleUsers = useMemo(() => (isManager ? safeUsers : safeUsers.filter(u => u.id === currentUser)), [isManager, safeUsers, currentUser]);
 
   const [tab,          setTab]          = useState('balances');
@@ -301,9 +314,9 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
   // events per engineer (all years)
   const eventsByUser = useMemo(() => {
     const m = {};
-    safeUsers.forEach(u => { m[u.id] = buildEvents(safeTimesheets[u.id], safeToil, safeUpgrades, bhCover, u.id); });
+    safeUsers.forEach(u => { m[u.id] = buildEvents(safeTimesheets[u.id], safeToil, safeUpgrades, bhCover, u.id, bhDates, autoBhActive); });
     return m;
-  }, [safeUsers, safeTimesheets, safeToil, safeUpgrades, bhCover]);
+  }, [safeUsers, safeTimesheets, safeToil, safeUpgrades, bhCover, bhDates, autoBhActive]);
 
   const archiveYears = useMemo(() => {
     let min = 9999;
@@ -336,7 +349,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
     out.push(['Date', 'Type', 'Source', 'Reason / note', 'Earned (h)', 'Used (h)', 'Balance after (h)', 'Status', 'Approved by']);
     lines.forEach(l => out.push([
       l.date, l.used > 0 ? 'Used' : 'Earned', l.source, l.reason || l.rejectReason || '',
-      l.earn || '', l.used || '', l.counted ? l.running : '', l.counted ? 'Counted' : (l.status || ''), nameOf(l.approvedBy),
+      l.earn || '', l.used || '', l.counted ? l.running : '', l.counted ? 'Counted' : (l.superseded ? 'Replaced by automatic bank holiday rule' : (l.status || '')), nameOf(l.approvedBy),
     ]));
     out.push([], ['Carried in (h)', s.carryIn], ['Earned (h)', s.earned], ['Used (h)', s.used], ['Balance (h)', s.balance], ['Pending bookings (h)', s.pending]);
     return out;
@@ -368,9 +381,9 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
     const uid  = form.userId || currentUser;
     const yr   = form.date ? parseInt(form.date.slice(0, 4), 10) : currentYear;
     const rest = editId ? safeToil.filter(t => t.id !== editId) : safeToil;
-    const ev   = buildEvents(safeTimesheets[uid], rest, safeUpgrades, bhCover, uid);
+    const ev   = buildEvents(safeTimesheets[uid], rest, safeUpgrades, bhCover, uid, bhDates, autoBhActive);
     return { year: yr, s: summariseYear(ev, yr) };
-  }, [showModal, form.type, form.userId, form.date, editId, currentUser, currentYear, safeToil, safeTimesheets, safeUpgrades, bhCover]);
+  }, [showModal, form.type, form.userId, form.date, editId, currentUser, currentYear, safeToil, safeTimesheets, safeUpgrades, bhCover, bhDates, autoBhActive]);
   const exceeds = !!bookable && (+form.hours || 0) > bookable.s.bookable + 1e-9;
 
   const save = () => {
@@ -452,7 +465,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
       {tab === 'balances' && (
         <div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 12, marginBottom: 20 }}>
-            <Figure label={isManager ? 'Team earned' : 'Earned'} value={fmtH(totals.earned)} color={T.green} sub="incl. carried in" />
+            <Figure label={isManager ? 'Team earned' : 'Earned'} value={fmtH(totals.earned)} color={T.green} sub="this year, excl. carried in" />
             <Figure label={isManager ? 'Team used' : 'Used'}     value={fmtH(totals.used)}   color={T.amber} sub="approved bookings" />
             <Figure label={isManager ? 'Team balance' : 'Balance'} value={fmtH(totals.balance)} color={T.accent} sub="available to take" />
             <Figure label="Pending" value={fmtH(totals.pending)} color={T.purple} sub="awaiting approval" />
@@ -494,7 +507,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
                       <td style={{ ...TD, color: T.textSec }}>{s.upgrades ? fmtH(s.upgrades) : '—'}</td>
                       <td style={{ ...TD, color: T.textSec }}>{s.bh ? fmtH(s.bh) : '—'}</td>
                       <td style={{ ...TD, color: T.textSec }}>{s.manual ? fmtH(s.manual) : '—'}</td>
-                      <td style={{ ...TD, color: T.green, fontWeight: 700 }}>{fmtH(s.earned + s.carryIn)}</td>
+                      <td style={{ ...TD, color: T.green, fontWeight: 700 }}>{fmtH(s.earned)}</td>
                       <td style={{ ...TD, color: s.used ? T.amber : T.textMuted, fontWeight: 700 }}>
                         {fmtH(s.used)}{s.overUsed > 0 && <div style={{ fontSize: 9.5, color: T.red }}>over by {fmtH(s.overUsed)}</div>}
                       </td>
@@ -513,7 +526,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
             </div>
           </div>
           <div style={{ fontSize: 11, color: T.textMuted, marginTop: 10 }}>
-            Earned includes TOIL carried in. Balance = Earned − Used (never below zero). See the Rules tab for how each figure is worked out.
+            Balance = Carried in + Earned − Used (never below zero). Earned is this year only. See the Rules tab for how each figure is worked out.
           </div>
         </div>
       )}
@@ -583,7 +596,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
                     <tbody>
                       {ledgerLines.map(l => {
                         const sc = l.status === 'approved' ? T.green : l.status === 'rejected' ? T.red : T.amber;
-                        const editable = canAdmin && !isArchive && l.entryId && /^t/.test(String(l.entryId)) === true && safeToil.some(t => t.id === l.entryId);
+                        const editable = canAdmin && !isArchive && !!l.entryId && safeToil.some(t => t.id === l.entryId);
                         return (
                           <tr key={l.key} style={{ borderBottom: `1px solid ${T.border}`, opacity: l.counted ? 1 : 0.6 }}>
                             <td style={{ ...TD, textAlign: 'left', color: T.textSec }}>{fmtDate(l.date)}</td>
@@ -592,7 +605,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
                             <td style={{ ...TD, color: l.earn ? T.green : T.textMuted }}>{l.earn ? `+${r1(l.earn)}h` : '—'}</td>
                             <td style={{ ...TD, color: l.used ? T.amber : T.textMuted }}>{l.used ? `−${r1(l.used)}h` : '—'}</td>
                             <td style={{ ...TD, color: l.counted ? (l.running < 0 ? T.red : T.accent) : T.textMuted, fontWeight: 700 }}>{l.counted ? fmtH(l.running) : '—'}</td>
-                            <td style={TD}><Pill label={l.counted ? 'Counted' : (l.status === 'rejected' ? 'Rejected' : 'Pending')} color={l.counted ? T.green : sc} /></td>
+                            <td style={TD}><Pill label={l.counted ? 'Counted' : (l.superseded ? 'Replaced by BH rule' : (l.status === 'rejected' ? 'Rejected' : 'Pending'))} color={l.counted ? T.green : (l.superseded ? T.purple : sc)} /></td>
                             <td style={TD}>{editable && <Btn onClick={() => deleteEntry(l.entryId)} title="Delete entry">🗑</Btn>}</td>
                           </tr>
                         );
@@ -629,7 +642,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
             {[
               ['1', 'Earned 1:1 for hours actually worked', 'Incident work and approved upgrade work. Standby / waiting on call earns nothing.'],
               ['2', `Bank holiday cover = ${BH_TOIL_HOURS}h`, 'Covering a weekday bank holiday on call gives back the standard 09:00–18:00 day. Not given if on leave or if the bank holiday falls on a weekend.'],
-              ['3', 'Only approved entries count', 'Manual accruals and bookings that are pending or rejected are shown but never counted.'],
+              ['3', 'Only approved entries count', 'Manual accruals count as entered once approved. Pending or rejected entries are shown but never counted. Exception: a manual accrual added for a bank holiday (dated on one, or mentioning it) is replaced by the automatic 9h on-call rule so it is never counted twice.'],
               ['4', 'Per calendar year, then archived', 'TOIL 2026, TOIL 2027… Used hours are taken from the oldest TOIL first, so only unused December-earned TOIL carries into the next year. The rest expires on 31 Dec.'],
               ['5', 'Balance = Carried in + Earned − Used', 'Never below zero. Used and Balance are always shown separately; over-use is flagged in red.'],
               ['6', 'No over-booking', 'A booking cannot exceed the balance still available after pending bookings.'],
