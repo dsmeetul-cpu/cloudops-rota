@@ -4371,8 +4371,37 @@ function MyAccount({ currentUser, users, setUsers, driveToken, profilePics, setP
 }
 
 // ── Main App ───────────────────────────────────────────────────────────────
+// ── Mobile phone access ────────────────────────────────────────────────────────
+// Only MOBILE_ALLOWED_USER may use the app on a mobile PHONE. Everyone else must
+// use a computer or tablet. NOTE: this check runs in the browser, so it stops normal
+// use but is not a security boundary against a determined person — see notes.
+const MOBILE_ALLOWED_USER = 'MBA47';
+function isPhoneDevice() {
+  if (typeof navigator === 'undefined' || typeof window === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPhone|iPod|Android.+Mobile|Windows Phone|IEMobile|BlackBerry|Opera Mini|Mobile Safari.+Mobile/i.test(ua)) return true;
+  // "Request Desktop Website" on a phone hides the phone user-agent: fall back to
+  // touch + a phone-sized physical screen (iPads and larger tablets are 700px+).
+  const touch = (navigator.maxTouchPoints || 0) > 1;
+  const small = Math.min(window.screen?.width || 9999, window.screen?.height || 9999) < 500;
+  return touch && small;
+}
+function MobileBlocked({ onBack }) {
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: '#0a0e1a', color: '#e2e8f0', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 14, padding: 28, textAlign: 'center', fontFamily: "'DM Sans', system-ui, sans-serif", zIndex: 10000 }}>
+      <div style={{ fontSize: 44 }}>📵</div>
+      <div style={{ fontSize: 20, fontWeight: 800 }}>Mobile access isn’t available</div>
+      <div style={{ fontSize: 14, color: '#94a3b8', maxWidth: 340, lineHeight: 1.6 }}>
+        CloudOps can’t be used on a mobile phone. Please open it on your laptop, desktop or tablet.
+      </div>
+      {onBack && <button onClick={onBack} style={{ marginTop: 8, padding: '10px 22px', background: 'rgba(255,255,255,0.08)', border: '1px solid rgba(255,255,255,0.18)', borderRadius: 9, color: '#e2e8f0', fontSize: 14, fontWeight: 700, cursor: 'pointer' }}>Back</button>}
+    </div>
+  );
+}
+
 export default function App() {
   const [loggedIn, setLoggedIn]       = useState(false);
+  const [mobileBlocked, setMobileBlocked] = useState(false);
   const [currentUser, setCurrentUser] = useState('');
   const [page, setPage]               = useState('oncall');
   // Set by Payroll when someone clicks an incident-hours figure; consumed by
@@ -4932,6 +4961,9 @@ export default function App() {
   };
 
   const login = async (uid) => {
+    // Mobile phones: only MBA47 may sign in
+    if (isPhoneDevice() && uid !== MOBILE_ALLOWED_USER) { setMobileBlocked(true); return; }
+    setMobileBlocked(false);
     setCurrentUser(uid);
     setPage(uid === 'MBA47' ? 'dashboard' : 'oncall');
 
@@ -5243,6 +5275,8 @@ export default function App() {
     }
   };
 
+  if (mobileBlocked) return <MobileBlocked onBack={() => setMobileBlocked(false)} />;
+
   if (!loggedIn) return (
     <>
       {loadingAfterLogin && (
@@ -5269,6 +5303,9 @@ export default function App() {
       <LoginScreen onLogin={login} driveToken={driveToken} onConnectDrive={connectDrive} users={users} connectingDrive={connectingDrive} driveReady={driveReady} registryLoadFailed={registryLoadFailed} />
     </>
   );
+
+  // Backup guard: a signed-in non-MBA47 user must never reach the app on a phone
+  if (isPhoneDevice() && currentUser !== MOBILE_ALLOWED_USER) return <MobileBlocked />;
 
   return (
     <>
