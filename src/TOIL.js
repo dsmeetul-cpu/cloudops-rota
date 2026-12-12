@@ -175,99 +175,67 @@ function buildBankHolidayCover(users, rota, bankHolidays, holidays) {
   return out;
 }
 
-// ── TOIL balance calculator ───────────────────────────────────────────────────
-// TOIL accrues ONLY from:
-//   • INC timesheet entries (worked_wd + worked_we on incident rows, filtered by e.date)
-//   • upgradeEntries array (each has .date and .engineerTimes)
+// ── TOIL balance calculator (per calendar year) ───────────────────────────────
+// TOIL is tracked per calendar year: "TOIL 2026", "TOIL 2027" ...
+// Accrues ONLY from:
+//   • INC timesheet entries (worked_wd + worked_we on incident rows)
+//   • upgradeEntries (approved engineerTimes)
+//   • Bank holiday on-call cover (bhCover, see buildBankHolidayCover)
+//   • Manual 'Accrued' entries added by an admin
 // Standby WD/WE hours do NOT generate TOIL.
-// upgradeEntries: raw upgrades array (pre-filtered or full — filtered here by date & engineerId)
-function calcTOILBalance(timesheetEntries, toilEntries, userId, upgradeEntries = [], bhCover = []) {
-  const ts     = Array.isArray(timesheetEntries) ? timesheetEntries : [];
-  const toil   = Array.isArray(toilEntries)      ? toilEntries      : Object.values(toilEntries || {});
-  const cutoff = toilAccrualCutoff(); // e.g. "2025-12-01"
+// Carry-over: whatever is left of the PREVIOUS December carries into the new
+// year as an opening balance. Jan–Nov of earlier years do not carry.
+function calcTOILBalance(timesheetEntries, toilEntries, userId, upgradeEntries = [], bhCover = [], year = new Date().getFullYear()) {
+  const ts    = Array.isArray(timesheetEntries) ? timesheetEntries : [];
+  const toil  = Array.isArray(toilEntries)      ? toilEntries      : Object.values(toilEntries || {});
+  const ups   = Array.isArray(upgradeEntries)   ? upgradeEntries   : [];
+  const bhs   = (Array.isArray(bhCover) ? bhCover : []).filter(c => c.userId === userId);
+  const inRange = (d, from, to) => (d || '') >= from && (d || '') <= to;
 
-  // ── Incident hours (INC rows within active window) ─────────────────────────
-  const incidentWorked = ts
-    .filter(t => t.week && t.week.startsWith('INC') && (t.date || '') >= cutoff)
-    .reduce((a, t) => a + (t.worked_wd || 0) + (t.worked_we || 0), 0);
+  const sumBetween = (from, to) => {
+    const inc = ts
+      .filter(t => t.week && t.week.startsWith('INC') && inRange(t.date, from, to))
+      .reduce((a, t) => a + (t.worked_wd || 0) + (t.worked_we || 0), 0);
+    const upg = ups
+      .filter(up => inRange(up.date, from, to))
+      .reduce((a, up) => {
+        const et = (up.engineerTimes || []).find(e => e.engineerId === userId && e.approved);
+        return a + (et ? (+et.hours || 0) : 0);
+      }, 0);
+    const bh = bhs.filter(c => inRange(c.date, from, to)).reduce((a, c) => a + c.hours, 0);
+    const manual = toil
+      .filter(t => t.userId === userId && t.type === 'Accrued' && t.status === 'approved' && inRange(t.date, from, to))
+      .reduce((a, t) => a + (+t.hours || 0), 0);
+    const used = toil
+      .filter(t => t.userId === userId && t.type === 'Used' && t.status === 'approved' && inRange(t.date, from, to))
+      .reduce((a, t) => a + (+t.hours || 0), 0);
+    return { inc, upg, bh, manual, used };
+  };
 
-  // ── Upgrade hours (approved, within active window) ─────────────────────────
-  const upgradeWorked = (Array.isArray(upgradeEntries) ? upgradeEntries : [])
-    .filter(up => (up.date || '') >= cutoff)
-    .reduce((a, up) => {
-      const et = (up.engineerTimes || []).find(e => e.engineerId === userId && e.approved);
-      return a + (et ? (+et.hours || 0) : 0);
-    }, 0);
+  const cur  = sumBetween(`${year}-01-01`, `${year}-12-31`);
+  const prev = sumBetween(`${year - 1}-12-01`, `${year - 1}-12-31`);
+  const carryIn = Math.max(prev.inc + prev.upg + prev.bh + prev.manual - prev.used, 0);
 
-  // ── Bank holiday cover (on-call over a weekday BH → standard day back) ─────
-  const bhCoverList = (Array.isArray(bhCover) ? bhCover : []).filter(c => c.userId === userId);
-  const bhWorked    = bhCoverList.filter(c => (c.date || '') >= cutoff).reduce((a, c) => a + c.hours, 0);
-  const expiredBh   = bhCoverList.filter(c => (c.date || '') <  cutoff).reduce((a, c) => a + c.hours, 0);
-
-  // ── Manual TOIL entries (manager-added, within active window) ──────────────
-  const manualAccrued = toil
-    .filter(t => t.userId === userId && t.type === 'Accrued' && t.status === 'approved' && (t.date || '') >= cutoff)
-    .reduce((a, t) => a + (+t.hours || 0), 0);
-
-  // ── Used TOIL (within active window) ──────────────────────────────────────
-  const used = toil
-    .filter(t => t.userId === userId && t.type === 'Used' && t.status === 'approved' && (t.date || '') >= cutoff)
-    .reduce((a, t) => a + (+t.hours || 0), 0);
-
-  // ── Expired TOIL (accrued before cutoff — for breakdown display only) ──────
-  const expiredIncWorked = ts
-    .filter(t => t.week && t.week.startsWith('INC') && (t.date || '') < cutoff)
-    .reduce((a, t) => a + (t.worked_wd || 0) + (t.worked_we || 0), 0);
-  const expiredUpgradeWorked = (Array.isArray(upgradeEntries) ? upgradeEntries : [])
-    .filter(up => (up.date || '') < cutoff)
-    .reduce((a, up) => {
-      const et = (up.engineerTimes || []).find(e => e.engineerId === userId && e.approved);
-      return a + (et ? (+et.hours || 0) : 0);
-    }, 0);
-  const expiredManual = toil
-    .filter(t => t.userId === userId && t.type === 'Accrued' && t.status === 'approved' && (t.date || '') < cutoff)
-    .reduce((a, t) => a + (+t.hours || 0), 0);
-  const expiredTotal = Math.round((expiredIncWorked + expiredUpgradeWorked + expiredManual + expiredBh) * 10) / 10;
-
-  const autoToil     = incidentWorked + upgradeWorked + bhWorked;
-  const totalAccrued = autoToil + manualAccrued;
-  const balance      = Math.max(totalAccrued - used, 0);
-
-  // ── December carry-over: accrued in Dec of previous year ──────────────────
-  // cutoff is "YYYY-12-01"; Dec of that year = YYYY-12
-  const decYear  = cutoff.slice(0, 4); // e.g. "2025"
-  const decStart = `${decYear}-12-01`;
-  const decEnd   = `${decYear}-12-31`;
-  const decInc = ts
-    .filter(t => t.week && t.week.startsWith('INC') && (t.date || '') >= decStart && (t.date || '') <= decEnd)
-    .reduce((a, t) => a + (t.worked_wd || 0) + (t.worked_we || 0), 0);
-  const decUpg = (Array.isArray(upgradeEntries) ? upgradeEntries : [])
-    .filter(up => (up.date || '') >= decStart && (up.date || '') <= decEnd)
-    .reduce((a, up) => {
-      const et = (up.engineerTimes || []).find(e => e.engineerId === userId && e.approved);
-      return a + (et ? (+et.hours || 0) : 0);
-    }, 0);
-  const decManual = toil
-    .filter(t => t.userId === userId && t.type === 'Accrued' && t.status === 'approved' && (t.date || '') >= decStart && (t.date || '') <= decEnd)
-    .reduce((a, t) => a + (+t.hours || 0), 0);
-  const decBh = bhCoverList
-    .filter(c => (c.date || '') >= decStart && (c.date || '') <= decEnd)
-    .reduce((a, c) => a + c.hours, 0);
-  const decCarryover = Math.round((decInc + decUpg + decManual + decBh) * 10) / 10;
+  const autoToil     = cur.inc + cur.upg + cur.bh;
+  const totalAccrued = autoToil + cur.manual + carryIn;
+  const balance      = Math.max(totalAccrued - cur.used, 0);
+  const r = n => Math.round(n * 10) / 10;
 
   return {
-    cutoff,
-    workedOC:       Math.round((incidentWorked + upgradeWorked) * 10) / 10,
-    bhWorked:       Math.round(bhWorked * 10) / 10,
-    incidentWorked: Math.round(incidentWorked  * 10) / 10,
-    upgradeWorked:  Math.round(upgradeWorked   * 10) / 10,
-    autoToil:       Math.round(autoToil        * 10) / 10,
-    manualAccrued:  Math.round(manualAccrued   * 10) / 10,
-    used:           Math.round(used            * 10) / 10,
-    totalAccrued:   Math.round(totalAccrued    * 10) / 10,
-    balance:        Math.round(balance         * 10) / 10,
-    expiredTotal,
-    decCarryover,
+    year,
+    cutoff:         `${year}-01-01`,
+    workedOC:       r(cur.inc + cur.upg),
+    incidentWorked: r(cur.inc),
+    upgradeWorked:  r(cur.upg),
+    bhWorked:       r(cur.bh),
+    autoToil:       r(autoToil),
+    manualAccrued:  r(cur.manual),
+    used:           r(cur.used),
+    carryIn:        r(carryIn),
+    decCarryover:   r(carryIn),
+    totalAccrued:   r(totalAccrued),
+    balance:        r(balance),
+    expiredTotal:   0,
   };
 }
 
@@ -413,6 +381,21 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
     [users, rota, UK_BANK_HOLIDAYS, holidays]
   );
 
+  // ── Year view: current year is live, earlier years are archived ────────────
+  const currentYear = new Date().getFullYear();
+  const [viewYear, setViewYear] = useState(currentYear);
+  const [showArchive, setShowArchive] = useState(false);
+  const isArchive = viewYear < currentYear;
+  const archiveYears = useMemo(() => {
+    const ys = new Set();
+    const add = d => { const y = parseInt((d || '').slice(0, 4), 10); if (y && y < currentYear) ys.add(y); };
+    Object.values(safeTimesheets).forEach(rows => (Array.isArray(rows) ? rows : []).forEach(t => t.week && t.week.startsWith('INC') && add(t.date)));
+    safeUpgrades.forEach(up => add(up.date));
+    safeToil.forEach(t => add(t.date));
+    bhCover.forEach(c => add(c.date));
+    return [...ys].sort((a, b) => b - a);
+  }, [safeTimesheets, safeUpgrades, safeToil, bhCover, currentYear]);
+
   const visibleUsers = isManager ? users : users.filter(u => u.id === currentUser);
 
   const pendingRequests = safeToil.filter(t => t.status === 'pending');
@@ -421,9 +404,9 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
   // ── Pre-compute all balances ────────────────────────────────────────────────
   const allBalances = useMemo(() =>
     visibleUsers.map(u => {
-      return { u, b: calcTOILBalance(safeTimesheets[u.id], safeToil, u.id, safeUpgrades, bhCover) };
+      return { u, b: calcTOILBalance(safeTimesheets[u.id], safeToil, u.id, safeUpgrades, bhCover, viewYear) };
     }),
-    [visibleUsers, safeTimesheets, safeToil, safeUpgrades, bhCover]
+    [visibleUsers, safeTimesheets, safeToil, safeUpgrades, bhCover, viewYear]
   );
 
   // ── Summary stats (manager dashboard) ──────────────────────────────────────
@@ -527,6 +510,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
   // ── History filter + sort ────────────────────────────────────────────────────
   const filteredHistory = useMemo(() => {
     let rows = safeToil
+      .filter(t => (t.date || '').startsWith(String(viewYear)))
       .filter(t => isManager || t.userId === currentUser)
       .filter(t => filterUser   === 'all' || t.userId   === filterUser)
       .filter(t => filterStatus === 'all' || t.status   === filterStatus)
@@ -538,7 +522,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
       default: break;
     }
     return rows;
-  }, [safeToil, isManager, currentUser, filterUser, filterStatus, filterType, historySort]);
+  }, [safeToil, isManager, currentUser, filterUser, filterStatus, filterType, historySort, viewYear]);
 
   const tabs = [
     { id: 'overview',  label: 'Overview' },
@@ -557,19 +541,19 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <div style={{ width: 36, height: 36, borderRadius: 9, background: T.accentDim, border: `1px solid ${T.accentBrd}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18 }}>⏳</div>
             <div>
-              <h1 style={{ margin: 0, fontSize: 20, fontWeight: 800, letterSpacing: '-0.5px' }}>TOIL Manager</h1>
-              <div style={{ fontSize: 11, color: T.textMuted, marginTop: 2 }}>UK WTR 1998 · 1:1 accrual · no carryover cap</div>
+              <h1 style={{ margin: 0, fontSize: 20, fontWeight: 800, letterSpacing: '-0.5px' }}>TOIL {viewYear}{isArchive && <span style={{ marginLeft: 10, fontSize: 11, fontWeight: 700, color: T.textMuted, background: T.bgCard2, border: `1px solid ${T.border}`, borderRadius: 5, padding: '2px 8px', verticalAlign: 'middle' }}>📦 ARCHIVED</span>}</h1>
+              <div style={{ fontSize: 11, color: T.textMuted, marginTop: 2 }}>UK WTR 1998 · 1:1 accrual · December carries into next year</div>
             </div>
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          {canAdmin && (
+          {canAdmin && !isArchive && (
             <button onClick={() => openManual()}
               style={{ padding: '8px 16px', background: T.bgCard2, border: `1px solid ${T.borderHi}`, borderRadius: 9, color: T.textSec, fontWeight: 600, fontSize: 13, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
               <span>＋</span> Manual Entry
             </button>
           )}
-          {canAdmin && (
+          {canAdmin && !isArchive && (
             <button onClick={openBook}
               style={{ padding: '9px 20px', background: T.accent, color: '#000', border: 'none', borderRadius: 9, fontWeight: 800, fontSize: 13, cursor: 'pointer', boxShadow: `0 0 18px rgba(0,194,255,0.3)`, display: 'flex', alignItems: 'center', gap: 6 }}>
               📅 Book TOIL
@@ -577,6 +561,41 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
           )}
         </div>
       </div>
+
+      {/* ── Year selector: current year + archive ──────────────────────────── */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16, flexWrap: 'wrap' }}>
+        <button onClick={() => { setViewYear(currentYear); setShowArchive(false); }}
+          style={{ padding: '7px 16px', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 800, fontFamily: 'inherit',
+                   background: !isArchive ? T.accent : T.bgCard2, color: !isArchive ? '#000' : T.textSec,
+                   border: `1px solid ${!isArchive ? T.accent : T.border}` }}>
+          TOIL {currentYear}
+        </button>
+        {archiveYears.length > 0 && (
+          <button onClick={() => setShowArchive(v => !v)}
+            style={{ padding: '7px 14px', borderRadius: 8, cursor: 'pointer', fontSize: 12, fontWeight: 700, fontFamily: 'inherit',
+                     background: isArchive || showArchive ? 'rgba(148,163,184,0.12)' : 'transparent', color: T.textSec,
+                     border: `1px solid ${T.border}` }}>
+            📦 Archive ({archiveYears.length}) {showArchive ? '▲' : '▼'}
+          </button>
+        )}
+        {showArchive && archiveYears.map(y => (
+          <button key={y} onClick={() => setViewYear(y)}
+            style={{ padding: '6px 12px', borderRadius: 7, cursor: 'pointer', fontSize: 12, fontWeight: 700, fontFamily: 'inherit',
+                     background: viewYear === y ? 'rgba(148,163,184,0.25)' : T.bgCard2, color: viewYear === y ? T.textPri : T.textMuted,
+                     border: `1px solid ${viewYear === y ? T.borderHi : T.border}` }}>
+            TOIL {y}
+          </button>
+        ))}
+      </div>
+      {isArchive && (
+        <div style={{ background: 'rgba(148,163,184,0.08)', border: `1px solid ${T.border}`, borderRadius: 9, padding: '9px 14px', fontSize: 12, color: T.textSec, marginBottom: 16, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <span>📦 <strong>TOIL {viewYear}</strong> is archived and read-only.</span>
+          <button onClick={() => { setViewYear(currentYear); setShowArchive(false); }}
+            style={{ marginLeft: 'auto', padding: '4px 12px', background: T.accent, color: '#000', border: 'none', borderRadius: 6, fontWeight: 800, fontSize: 11, cursor: 'pointer' }}>
+            ← Back to TOIL {currentYear}
+          </button>
+        </div>
+      )}
 
       {/* ── Manager summary strip ───────────────────────────────────────────── */}
       {isManager && summaryStats && (
@@ -594,7 +613,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
         <span>🇬🇧</span>
         <span>
           <strong>UK WTR 1998:</strong> TOIL accrues at <strong>1:1</strong> for hours <em>actively worked</em> during on-call.
-          Standby-only hours do not accrue TOIL. No carryover cap — balance carries forward indefinitely.
+          Standby-only hours do not accrue TOIL. TOIL is tracked per calendar year; whatever is left of December carries into the next year.
         </span>
       </div>
 
@@ -683,8 +702,8 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
 
                     {/* Carryover policy notice */}
                     <div style={{ fontSize: 10, color: T.textMuted, marginBottom: 10, background: 'rgba(255,255,255,0.03)', borderRadius: 6, padding: '6px 10px', lineHeight: 1.5 }}>
-                      📅 Active window: <span style={{ color: T.accent, fontFamily: T.mono }}>1 Dec {b.cutoff.slice(0,4)}</span> → today
-                      &nbsp;·&nbsp; Dec accrual carries over · Jan–Nov resets annually
+                      📅 <span style={{ color: T.accent, fontFamily: T.mono }}>1 Jan {b.year} – 31 Dec {b.year}</span>
+                      &nbsp;·&nbsp; Unused December TOIL carries into {b.year + 1}
                     </div>
 
                     {/* Current window accrual */}
@@ -703,25 +722,19 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
                     </div>
 
                     {/* Dec carryover */}
-                    {b.decCarryover > 0 && (
+                    {b.carryIn > 0 && (
                       <div style={{ fontSize: 12, color: '#a78bfa', marginBottom: 3, fontFamily: T.mono }}>
-                        🎄 {b.decCarryover}h carried from Dec {b.cutoff.slice(0,4)}
+                        🎄 {b.carryIn}h carried in from Dec {b.year - 1}
                       </div>
                     )}
 
-                    {/* Expired */}
-                    {b.expiredTotal > 0 && (
-                      <div style={{ fontSize: 12, color: T.textMuted, marginBottom: 3, fontFamily: T.mono, textDecoration: 'line-through' }}>
-                        ✖ {b.expiredTotal}h expired (pre {b.cutoff.slice(0,4)}-12-01)
-                      </div>
-                    )}
 
                     <div style={{ borderTop: `1px solid ${T.border}`, marginTop: 8, paddingTop: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <span style={{ fontSize: 11, color: T.textMuted }}>Net balance</span>
                       <span style={{ fontSize: 15, fontWeight: 800, color, fontFamily: T.mono }}>{b.balance}h</span>
                     </div>
 
-                    {isManager && (
+                    {isManager && !isArchive && (
                       <button onClick={() => openManual({ userId: u.id })}
                         style={{ width: '100%', marginTop: 10, padding: '6px 0', background: T.bgCard2, border: `1px solid ${T.border}`, borderRadius: 7, color: T.textSec, fontSize: 11, cursor: 'pointer', fontWeight: 700 }}>
                         + Add Entry for {u.name.split(' ')[0]}
@@ -1034,18 +1047,18 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
           {/* ── Detailed data table ────────────────────────────────────────── */}
           <div style={{ background: T.bgCard2, border: `1px solid ${T.border}`, borderRadius: 12, padding: '18px 20px' }}>
             <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 4 }}>Engineer Detail Table</div>
-            <div style={{ fontSize: 11, color: T.textMuted, marginBottom: 4 }}>Full TOIL breakdown per engineer · active window only</div>
+            <div style={{ fontSize: 11, color: T.textMuted, marginBottom: 4 }}>Full TOIL breakdown per engineer · selected year only</div>
             {allBalances[0] && (
               <div style={{ fontSize: 11, color: T.accent, marginBottom: 14, fontFamily: T.mono }}>
-                📅 Active window: 1 Dec {allBalances[0].b.cutoff.slice(0,4)} → today
-                &nbsp;·&nbsp; <span style={{ color: T.textMuted }}>Dec accrual carries over · Jan–Nov resets annually</span>
+                📅 TOIL {allBalances[0].b.year}
+                &nbsp;·&nbsp; <span style={{ color: T.textMuted }}>Unused December TOIL carries into the next year</span>
               </div>
             )}
             <div style={{ overflowX: 'auto' }}>
               <table style={{ width: '100%', borderCollapse: 'collapse' }}>
                 <thead>
                   <tr style={{ background: 'rgba(255,255,255,0.04)' }}>
-                    {['Engineer', 'Incidents', 'Upgrades', 'Manual', 'Total Accrued', 'Used', 'Dec Carryover', 'Expired', 'Balance', 'Status'].map(h => (
+                    {['Engineer', 'Incidents', 'Upgrades', 'Manual', 'Total Accrued', 'Used', 'Carried In', 'Balance', 'Status'].map(h => (
                       <th key={h} style={{ padding: '8px 12px', borderBottom: `1px solid ${T.border}`, fontSize: 10, fontWeight: 700, color: T.textMuted, textTransform: 'uppercase', letterSpacing: '0.5px', textAlign: h === 'Engineer' ? 'left' : 'right', whiteSpace: 'nowrap' }}>{h}</th>
                     ))}
                   </tr>
@@ -1070,8 +1083,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
                         <td style={{ padding: '9px 12px', textAlign: 'right', fontFamily: T.mono, fontSize: 12, color: '#93c5fd' }}>{b.manualAccrued}h</td>
                         <td style={{ padding: '9px 12px', textAlign: 'right', fontFamily: T.mono, fontSize: 12, color: T.textSec }}>{b.totalAccrued}h</td>
                         <td style={{ padding: '9px 12px', textAlign: 'right', fontFamily: T.mono, fontSize: 12, color: T.amber }}>{b.used}h</td>
-                        <td style={{ padding: '9px 12px', textAlign: 'right', fontFamily: T.mono, fontSize: 12, color: '#a78bfa' }}>{b.decCarryover > 0 ? `${b.decCarryover}h` : '—'}</td>
-                        <td style={{ padding: '9px 12px', textAlign: 'right', fontFamily: T.mono, fontSize: 12, color: T.textMuted }}>{b.expiredTotal > 0 ? <span style={{ textDecoration: 'line-through' }}>{b.expiredTotal}h</span> : '—'}</td>
+                        <td style={{ padding: '9px 12px', textAlign: 'right', fontFamily: T.mono, fontSize: 12, color: '#a78bfa' }}>{b.carryIn > 0 ? `${b.carryIn}h` : '—'}</td>
                         <td style={{ padding: '9px 12px', textAlign: 'right', fontFamily: T.mono, fontSize: 13, color, fontWeight: 800 }}>{b.balance}h</td>
                         <td style={{ padding: '9px 12px', textAlign: 'right' }}>
                           <span style={{ fontSize: 10, color: status.c, fontWeight: 700, background: `${status.c}18`, padding: '2px 8px', borderRadius: 4 }}>{status.l}</span>
@@ -1167,7 +1179,7 @@ export default function TOIL({ users, timesheets, toil, setToil, currentUser, is
           {/* Live balance preview */}
           {form.type === 'Used' && form.hours && (() => {
             const uid = form.userId || currentUser;
-            const cur = calcTOILBalance(safeTimesheets[uid], safeToil, uid, safeUpgrades, bhCover);
+            const cur = calcTOILBalance(safeTimesheets[uid], safeToil, uid, safeUpgrades, bhCover, currentYear);
             const after = Math.max(cur.balance - (+form.hours || 0), 0);
             return (
               <div style={{ background: 'rgba(0,194,255,0.07)', border: `1px solid ${T.accentBrd}`, borderRadius: 8, padding: '8px 12px', fontSize: 12, color: '#93c5fd', marginBottom: 4 }}>
