@@ -159,7 +159,7 @@ const Label = ({ children }) => <div style={{ fontSize: 11, fontWeight: 700, col
 // ═══════════════════════════════════════════════════════════════════════════
 // ENGINEER: request + own record
 // ═══════════════════════════════════════════════════════════════════════════
-export function MyTimeIssues({ currentUser, users, driveToken, today, existingDates = [], lates = [] }) {
+export function MyTimeIssues({ currentUser, driveToken, today, existingDates = [], lates = [] }) {
   const { store, update, saving, error } = useIssueStore(driveToken);
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState({ date: today, time: '09:00', where: 'office', reason: '' });
