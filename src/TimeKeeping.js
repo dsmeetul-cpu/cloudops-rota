@@ -5,6 +5,7 @@
 
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { driveWrite, driveRead } from './hooks/useGoogleDrive';
+import { MyTimeIssues, TimeIssuesPanel } from './TimeIssues';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 const RTO_DAYS_REQUIRED = 3;
@@ -1190,6 +1191,27 @@ export default function TimeKeeping({
 
   // ── My monthly entries + hours (engineer view) ──────────────────────────────
   const myEntries      = userEntries(currentUser);
+
+  // ── Late arrivals as plain records (for the Issues tab + monthly flags) ─────
+  // Entries created from an approved "I forgot to check in" request are counted
+  // under that request instead, so they are not counted twice as late.
+  const buildLates = (uids) => uids.flatMap(uid =>
+    userEntries(uid)
+      .filter(e => e.checkIn && !e.forgotCheckIn && e.status !== 'absent'
+        && computeLateStatus(e.checkIn, { userId: uid, date: e.date, rota })?.status === 'late')
+      .map(e => ({ userId: uid, date: e.date, checkIn: e.checkIn, reason: e.lateReason || '', approved: e.lateReasonApproved }))
+  );
+
+  // Approved "I forgot to check in" → real, confirmed check-in entry
+  const addApprovedForgotEntry = (req) => {
+    upsertEntry(req.userId, {
+      id: `ck-${req.userId}-forgot-${req.id}`, date: req.date, checkIn: req.time, checkOut: null,
+      status: req.where === 'wfh' ? 'wfh' : 'office',
+      notes: `Forgot to check in — approved by Meetul. Reason: ${req.reason}${req.managerComment ? ` | Manager: ${req.managerComment}` : ''}`,
+      confirmedByManager: true, confirmedAt: new Date().toISOString(), device: 'manual', checkOutDevice: null,
+      lateReason: null, lateNotifiedManager: false, forgotCheckIn: true,
+    });
+  };
   const myTodayEntry   = todayEntry(currentUser);
   const amCheckedIn    = isCheckedIn(currentUser);
   const amCheckedOut   = isCheckedOut(currentUser);
@@ -1840,6 +1862,9 @@ export default function TimeKeeping({
           );
         })()}
 
+        <MyTimeIssues currentUser={currentUser} users={users} driveToken={driveToken} today={today}
+          existingDates={myEntries.map(e => e.date)} lates={buildLates([currentUser])} />
+
         {/* Tab bar — week / month / my stats (today card is always shown above) */}
         <div style={{ display: 'flex', gap: 4, marginBottom: 16 }}>
           {[{ id: 'week', label: '📅 Weekly View' }, { id: 'month', label: '📆 Monthly View' }, { id: 'stats', label: '📊 My Stats' }].map(t => (
@@ -2265,6 +2290,7 @@ export default function TimeKeeping({
     { id: 'week',      label: '📅 Weekly' },
     { id: 'month',     label: '📆 Monthly' },
     { id: 'heatmap',   label: '🔥 Heat Map' },
+    { id: 'issues',    label: '🚩 Time Issues' },
     { id: 'alerts',    label: `🚨 Alerts${patternAlerts.filter(a => a.hasPattern).length > 0 ? ` (${patternAlerts.filter(a => a.hasPattern).length})` : ''}` },
     { id: 'log',       label: '📋 Log' },
     // ── Per-engineer tabs ──
@@ -3499,6 +3525,11 @@ export default function TimeKeeping({
             </table>
           </div>
         </div>
+      )}
+
+      {tab === 'issues' && (
+        <TimeIssuesPanel users={engineers} isManager={isManager} driveToken={driveToken}
+          lates={buildLates(engineers.map(u => u.id))} onApproveForgot={addApprovedForgotEntry} />
       )}
 
       {/* ══ PER-ENGINEER TAB ══ */}
