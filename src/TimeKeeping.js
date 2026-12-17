@@ -174,10 +174,20 @@ function isBankHoliday(dateStr, bh) {
   return (bh || []).some(b => (b.date || b) === dateStr);
 }
 function isOnHoliday(dateStr, userId, holidays) {
-  return (holidays || []).some(h =>
-    h.userId === userId && h.status === 'approved' &&
-    dateStr >= h.startDate && dateStr <= h.endDate
-  );
+  // Holidays.js stores leave as { start, end }; older data used { startDate, endDate }. Accept both.
+  const list = Array.isArray(holidays) ? holidays : Object.values(holidays || {});
+  return list.some(h => {
+    if (!h || h.userId !== userId || h.status !== 'approved') return false;
+    const st = h.start || h.startDate;
+    const en = h.end || h.endDate || st;
+    return !!st && dateStr >= st && dateStr <= en;
+  });
+}
+// Approved TOIL *taken* (type 'Used') on that date. Accruals / pending / rejected don't count.
+function isOnToil(dateStr, userId, toil) {
+  const list = Array.isArray(toil) ? toil : Object.values(toil || {});
+  return list.some(t => t && (t.userId === userId || t.uid === userId)
+    && t.date === dateStr && t.type === 'Used' && t.status === 'approved');
 }
 function addDays(dateStr, n) {
   const d = new Date(dateStr + 'T12:00:00');
@@ -1117,7 +1127,7 @@ export default function TimeKeeping({
     while (cur <= endDate) {
       if (isWeekday(cur)) {
         const isBH  = isBankHoliday(cur, bh);
-        const isHol = isOnHoliday(cur, userId, holidays);
+        const isHol = isOnHoliday(cur, userId, holidays) || isOnToil(cur, userId, toil);
         if (isBH)        { bankHolCount++; officeDays++; }
         else if (isHol)  { holidayCount++; }
         else if (cur <= today) {
@@ -1147,7 +1157,7 @@ export default function TimeKeeping({
     const rtoCompliance = workdaysExHol > 0 ? Math.round((officeDays / workdaysExHol) * 100) : 0;
     return { officeDays, wfhDays, absentDays, bankHolCount, holidayCount, totalWorkdays,
       lateArrivals, onTimeDays, maxLateStreak, rtoCompliance };
-  }, [userEntries, bh, holidays, today]);
+  }, [userEntries, bh, holidays, toil, today]);
 
   // ── Pattern alerts (last 30 days) ───────────────────────────────────────────
   const patternAlerts = useMemo(() => {
@@ -1265,6 +1275,7 @@ export default function TimeKeeping({
       if (entry && entry.checkIn) return false; // already checked in
       if (isBankHoliday(todayStr, bh)) return false;
       if (isOnHoliday(todayStr, u.id, holidays)) return false;
+      if (isOnToil(todayStr, u.id, toil)) return false;
 
       // Determine grace threshold for this user today
       const prevDate  = addDays(todayStr, -1);
@@ -1282,7 +1293,7 @@ export default function TimeKeeping({
       // Normal day — alert after START_TIME
       return nowMins > startMins;
     });
-  }, [isManager, today, liveTime, users, todayEntry, bh, holidays, rota]);
+  }, [isManager, today, liveTime, users, todayEntry, bh, holidays, toil, rota]);
 
   // ── Full log (all entries, all users, date desc) ────────────────────────────
   const allEntriesLog = useMemo(() =>
@@ -1398,9 +1409,7 @@ export default function TimeKeeping({
     // ── Holiday / Bank Holiday / TOIL guard ─────────────────────────────────
     const isHolToday  = isOnHoliday(today, currentUser, holidays);
     const isBHolToday = isBankHoliday(today, bh);
-    const isToilToday = (toil || []).some(t =>
-      (t.userId === currentUser || t.uid === currentUser) && t.date === today
-    );
+    const isToilToday = isOnToil(today, currentUser, toil);
     if (isHolToday || isBHolToday || isToilToday) {
       const reason = isHolToday ? 'on holiday' : isBHolToday ? 'a bank holiday' : 'a TOIL day';
       if (!window.confirm(`Today is ${reason}. Check in anyway?`)) return;
@@ -1439,9 +1448,7 @@ export default function TimeKeeping({
     // ── Holiday / Bank Holiday / TOIL guard ─────────────────────────────────
     const isHol  = isOnHoliday(logForm.date, uid, holidays);
     const isBHol = isBankHoliday(logForm.date, bh);
-    const isToilDay = (toil || []).some(t =>
-      (t.userId === uid || t.uid === uid) && t.date === logForm.date
-    );
+    const isToilDay = isOnToil(logForm.date, uid, toil);
     if ((isHol || isBHol || isToilDay) && !editEntry) {
       const u = (users || []).find(x => x.id === uid);
       const reason = isHol ? 'holiday' : isBHol ? 'bank holiday' : 'TOIL day';
@@ -1746,9 +1753,7 @@ export default function TimeKeeping({
             {(() => {
               const isHolToday  = isOnHoliday(today, currentUser, holidays);
               const isBHolToday = isBankHoliday(today, bh);
-              const isToilToday = (toil || []).some(t =>
-                (t.userId === currentUser || t.uid === currentUser) && t.date === today
-              );
+              const isToilToday = isOnToil(today, currentUser, toil);
               const blockedReason = isHolToday ? "🏖 You're on holiday today"
                                   : isBHolToday ? '🏦 Bank holiday — no check-in needed'
                                   : isToilToday ? '🔄 TOIL day — no check-in needed'
@@ -1808,7 +1813,7 @@ export default function TimeKeeping({
             isWeekday(d)
             && !isOnHoliday(d, currentUser, holidays)
             && !isBankHoliday(d, bh)
-            && !(toil||[]).some(t=>(t.userId===currentUser||t.uid===currentUser)&&t.date===d)
+            && !isOnToil(d, currentUser, toil)
             && !myEntries.some(e=>e.date===d)
           );
           if (myMissedDates.length === 0) return null;
@@ -2274,13 +2279,13 @@ export default function TimeKeeping({
         .filter(d => isWeekday(d)
           && !isOnHoliday(d, u.id, holidays)
           && !isBankHoliday(d, bh)
-          && !(toil||[]).some(t=>(t.userId===u.id||t.uid===u.id)&&t.date===d)
+          && !isOnToil(d, u.id, toil)
           && !userEntries(u.id).some(e=>e.date===d)
         )
         .map(d => ({ kind: 'missed_entry', user: u, entry: { id: `missed-${u.id}-${d}`, date: d, _isMissed: true } }));
     });
     return [...unconfirmedNotifs, ...missReasons, ...pendingReviews, ...missedEntries];
-  }, [engineers, userEntries, rota]);
+  }, [engineers, userEntries, rota, holidays, toil, bh, today]);
 
   const mgTabs = [
     { id: 'today',     label: "📍 Today" },
@@ -2476,7 +2481,7 @@ export default function TimeKeeping({
                 const prevShift       = (rota[u.id] || {})[prevDate] || 'off';
                 const wasOnCall       = ONCALL_OVERNIGHT_SHIFTS.includes(prevShift);
                 const isHolidayToday  = isOnHoliday(today, u.id, holidays) || isBankHoliday(today, bh);
-                const isToilToday     = (toil || []).some(t => (t.userId === u.id || t.uid === u.id) && t.date === today);
+                const isToilToday     = isOnToil(today, u.id, toil);
                 const isDayOff        = isHolidayToday || isToilToday;
                 const isExpectedIn    = !isDayOff && isWeekday(today);
 
