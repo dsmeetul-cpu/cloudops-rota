@@ -1205,7 +1205,7 @@ export default function TimeKeeping({
   // Approved "I forgot to check in" → real, confirmed check-in entry
   const addApprovedForgotEntry = (req) => {
     upsertEntry(req.userId, {
-      id: `ck-${req.userId}-forgot-${req.id}`, date: req.date, checkIn: req.time, checkOut: null,
+      id: `ck-${req.userId}-forgot-${req.id}`, date: req.date, checkIn: req.approvedTime || req.time, checkOut: null,
       status: req.where === 'wfh' ? 'wfh' : 'office',
       notes: `Forgot to check in — approved by Meetul. Reason: ${req.reason}${req.managerComment ? ` | Manager: ${req.managerComment}` : ''}`,
       confirmedByManager: true, confirmedAt: new Date().toISOString(), device: 'manual', checkOutDevice: null,
@@ -3529,7 +3529,7 @@ export default function TimeKeeping({
 
       {tab === 'issues' && (
         <TimeIssuesPanel users={engineers} isManager={isManager} driveToken={driveToken}
-          lates={buildLates(engineers.map(u => u.id))} onApproveForgot={addApprovedForgotEntry} />
+          lates={buildLates(engineers.map(u => u.id))} onApproveForgot={addApprovedForgotEntry} entriesFor={userEntries} />
       )}
 
       {/* ══ PER-ENGINEER TAB ══ */}
