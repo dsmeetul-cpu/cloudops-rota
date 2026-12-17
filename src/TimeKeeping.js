@@ -1862,7 +1862,7 @@ export default function TimeKeeping({
           );
         })()}
 
-        <MyTimeIssues currentUser={currentUser} users={users} driveToken={driveToken} today={today}
+        <MyTimeIssues currentUser={currentUser} driveToken={driveToken} today={today}
           existingDates={myEntries.map(e => e.date)} lates={buildLates([currentUser])} />
 
         {/* Tab bar — week / month / my stats (today card is always shown above) */}
