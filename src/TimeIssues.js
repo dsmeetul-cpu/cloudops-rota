@@ -8,6 +8,7 @@
 //   { requests: [...], emails: { [flagKey]: {...} } }
 // Falls back to localStorage when there is no Drive token.
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { driveRead, driveWrite } from './hooks/useGoogleDrive';
 
 export const FLAG_THRESHOLD = 3;        // flagged when MORE than this many in a calendar month
@@ -141,17 +142,19 @@ function Pill({ color, children }) {
 const statusPill = s => s === 'approved' ? <Pill color={C.green}>✓ Approved</Pill> : s === 'rejected' ? <Pill color={C.red}>✗ Rejected</Pill> : <Pill color={C.amber}>⏳ Awaiting approval</Pill>;
 
 function Sheet({ title, onClose, children, wide }) {
-  return (
-    <div style={{ position: 'fixed', inset: 0, zIndex: 9999, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}
+  // Rendered into document.body so no parent (transform/overflow) can clip it
+  return createPortal(
+    <div style={{ position: 'fixed', inset: 0, zIndex: 99999, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}
       onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="card" style={{ width: '100%', maxWidth: wide ? 720 : 480, maxHeight: '92dvh', overflowY: 'auto', padding: 20 }}>
+      <div className="card" style={{ width: '100%', maxWidth: wide ? 720 : 480, maxHeight: '92vh', overflowY: 'auto', padding: 20, margin: 'auto', background: 'var(--bg-card, #0d1424)', border: '1px solid var(--border)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
           <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--text-primary)' }}>{title}</div>
           <button className="btn btn-secondary btn-sm" onClick={onClose}>✕</button>
         </div>
         {children}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
 const Label = ({ children }) => <div style={{ fontSize: 11, fontWeight: 700, color: C.t3, textTransform: 'uppercase', letterSpacing: '0.5px', margin: '12px 0 5px' }}>{children}</div>;
@@ -162,7 +165,7 @@ const Label = ({ children }) => <div style={{ fontSize: 11, fontWeight: 700, col
 export function MyTimeIssues({ currentUser, driveToken, today, existingDates = [], lates = [] }) {
   const { store, update, saving, error } = useIssueStore(driveToken);
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({ date: today, time: '09:00', where: 'office', reason: '' });
+  const [form, setForm] = useState({ date: today, time: '', where: 'office', reason: '', contacted: false, method: 'Teams / Slack message', contactedAt: '', evidence: '' });
   const [msg, setMsg] = useState('');
 
   const mine   = useMemo(() => store.requests.filter(r => r.userId === currentUser).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')), [store.requests, currentUser]);
@@ -177,12 +180,12 @@ export function MyTimeIssues({ currentUser, driveToken, today, existingDates = [
 
   const dup = mine.some(r => r.date === form.date && r.status !== 'rejected');
   const hasEntry = existingDates.includes(form.date);
-  const valid = form.date && form.time && form.reason.trim().length >= 5 && !dup && !hasEntry && form.date <= today;
+  const valid = form.date && form.time && form.reason.trim().length >= 5 && form.contacted && form.contactedAt && !dup && !hasEntry && form.date <= today;
 
   const submit = () => {
-    const rec = { id: `fci-${currentUser}-${Date.now()}`, type: 'forgot', userId: currentUser, date: form.date, time: form.time, where: form.where, reason: form.reason.trim(), status: 'pending', createdAt: nowIso(), updatedAt: nowIso() };
+    const rec = { id: `fci-${currentUser}-${Date.now()}`, type: 'forgot', userId: currentUser, date: form.date, time: form.time, where: form.where, reason: form.reason.trim(), contacted: true, contactMethod: form.method, contactedAt: form.contactedAt, evidence: form.evidence.trim(), status: 'pending', createdAt: nowIso(), updatedAt: nowIso() };
     update(s => ({ ...s, requests: [...s.requests, rec] }));
-    setOpen(false); setForm({ date: today, time: '09:00', where: 'office', reason: '' });
+    setOpen(false); setForm({ date: today, time: '', where: 'office', reason: '', contacted: false, method: 'Teams / Slack message', contactedAt: '', evidence: '' });
     setMsg('Sent to Meetul for approval. Your time is only added once approved.');
   };
 
@@ -227,7 +230,7 @@ export function MyTimeIssues({ currentUser, driveToken, today, existingDates = [
           <div style={{ fontSize: 12, color: C.t2 }}>Your time and reason must be approved by {MANAGER_NAME} before they are added to your record. Repeated requests (more than {FLAG_THRESHOLD} in a month) are flagged.</div>
           <Label>Date</Label>
           <input type="date" className="form-input" style={{ width: '100%' }} value={form.date} max={today} min={new Date(Date.now() - 31 * 864e5).toISOString().slice(0, 10)} onChange={e => setForm(f => ({ ...f, date: e.target.value }))} />
-          <Label>Time you actually started</Label>
+          <Label>Time you actually started (enter the real time — not a guess)</Label>
           <input type="time" className="form-input" style={{ width: '100%' }} value={form.time} onChange={e => setForm(f => ({ ...f, time: e.target.value }))} />
           <Label>Where were you working?</Label>
           <div style={{ display: 'flex', gap: 8 }}>
@@ -237,6 +240,28 @@ export function MyTimeIssues({ currentUser, driveToken, today, existingDates = [
           </div>
           <Label>Reason</Label>
           <textarea className="form-input" rows={3} style={{ width: '100%', resize: 'vertical' }} placeholder="Why did you not check in?" value={form.reason} onChange={e => setForm(f => ({ ...f, reason: e.target.value }))} />
+          <Label>How can {MANAGER_NAME} verify your start time? (optional but helps)</Label>
+          <textarea className="form-input" rows={2} style={{ width: '100%', resize: 'vertical' }} placeholder="e.g. VPN login 08:45, first Teams message 08:50, ticket worked on…" value={form.evidence} onChange={e => setForm(f => ({ ...f, evidence: e.target.value }))} />
+          <div style={{ marginTop: 14, padding: 12, border: `1px solid ${form.contacted ? C.green : C.border}55`, borderRadius: 9 }}>
+            <label style={{ display: 'flex', gap: 10, alignItems: 'flex-start', cursor: 'pointer', fontSize: 13 }}>
+              <input type="checkbox" checked={form.contacted} onChange={e => setForm(f => ({ ...f, contacted: e.target.checked }))} style={{ marginTop: 3, width: 18, height: 18 }} />
+              <span><b>I confirm I contacted {MANAGER_NAME}</b> to tell him I forgot to check in.</span>
+            </label>
+            {form.contacted && (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10, marginTop: 10 }}>
+                <div>
+                  <div style={{ fontSize: 11, color: C.t3, marginBottom: 4 }}>How</div>
+                  <select className="form-input" style={{ width: '100%' }} value={form.method} onChange={e => setForm(f => ({ ...f, method: e.target.value }))}>
+                    {['Teams / Slack message', 'Phone call', 'WhatsApp', 'Email', 'In person'].map(m => <option key={m}>{m}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <div style={{ fontSize: 11, color: C.t3, marginBottom: 4 }}>What time did you contact him?</div>
+                  <input type="time" className="form-input" style={{ width: '100%' }} value={form.contactedAt} onChange={e => setForm(f => ({ ...f, contactedAt: e.target.value }))} />
+                </div>
+              </div>
+            )}
+          </div>
           {dup && <div style={{ color: C.amber, fontSize: 12, marginTop: 8 }}>You already have a request for this date.</div>}
           {hasEntry && <div style={{ color: C.amber, fontSize: 12, marginTop: 8 }}>You already have a check-in for this date.</div>}
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
@@ -255,13 +280,15 @@ export function MyTimeIssues({ currentUser, driveToken, today, existingDates = [
 // props: users (engineers), isManager, driveToken, lates [{userId,date,checkIn,reason,approved}],
 //        onApproveForgot(request) – lets the parent create the real check-in entry,
 //        onCount(n) – optional, reports how many items need action (tab badge)
-export function TimeIssuesPanel({ users, isManager, driveToken, lates, onApproveForgot, onCount, focusUser }) {
+export function TimeIssuesPanel({ users, isManager, driveToken, lates, onApproveForgot, onCount, focusUser, entriesFor }) {
   const { store, update, saving, error } = useIssueStore(driveToken);
   const [sub, setSub] = useState('requests');
   const [userFilter, setUserFilter] = useState(focusUser || 'all');
   const [monthFilter, setMonthFilter] = useState('all');
   const [decide, setDecide] = useState(null);      // { req, action }
   const [comment, setComment] = useState('');
+  const [approvedTime, setApprovedTime] = useState('');
+  const [contactOk, setContactOk] = useState(null); // manager confirms the engineer really contacted him
   const [emailFlag, setEmailFlag] = useState(null);
   const [draft, setDraft] = useState({ subject: '', body: '' });
 
@@ -279,10 +306,10 @@ export function TimeIssuesPanel({ users, isManager, driveToken, lates, onApprove
 
   const doDecision = () => {
     const { req, action } = decide;
-    const upd = { ...req, status: action, managerComment: comment.trim(), decidedBy: 'MBA47', decidedAt: nowIso(), updatedAt: nowIso() };
+    const upd = { ...req, status: action, managerComment: comment.trim(), approvedTime: action === 'approved' ? approvedTime : null, contactConfirmedByManager: contactOk, decidedBy: 'MBA47', decidedAt: nowIso(), updatedAt: nowIso() };
     update(s => ({ ...s, requests: s.requests.map(r => (r.id === req.id ? upd : r)) }));
     if (action === 'approved' && onApproveForgot) onApproveForgot(upd);
-    setDecide(null); setComment('');
+    setDecide(null); setComment(''); setContactOk(null);
   };
 
   const openEmail = (flag) => {
@@ -301,6 +328,19 @@ export function TimeIssuesPanel({ users, isManager, driveToken, lates, onApprove
   const mailto = () => {
     const to = userById[emailFlag.userId]?.email || '';
     window.location.href = `mailto:${to}?subject=${encodeURIComponent(draft.subject)}&body=${encodeURIComponent(draft.body)}`;
+  };
+
+  // Evidence the app itself holds about when this person normally starts
+  const evidenceFor = (r) => {
+    const all = (entriesFor ? entriesFor(r.userId) : []).filter(e => e.checkIn && !e.forgotCheckIn && e.date < r.date).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 14);
+    const mins = all.map(e => { const [h, m] = e.checkIn.split(':').map(Number); return h * 60 + m; }).sort((a, b) => a - b);
+    const med = mins.length ? mins[Math.floor(mins.length / 2)] : null;
+    const fmt = n => `${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`;
+    const [ch, cm] = (r.time || '0:0').split(':').map(Number);
+    const claimed = ch * 60 + cm;
+    const submitted = new Date(r.createdAt);
+    const daysLater = Math.round((new Date(submitted.toISOString().slice(0, 10)) - new Date(r.date)) / 864e5);
+    return { typical: med != null ? fmt(med) : null, samples: mins.length, diff: med != null ? claimed - med : null, daysLater, submittedAt: submitted.toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' }) };
   };
 
   if (!isManager) return null;
@@ -349,11 +389,27 @@ export function TimeIssuesPanel({ users, isManager, driveToken, lates, onApprove
                   {f?.flagged && <Pill color={C.red}>🚩 {f.count} this month</Pill>}
                 </div>
                 <div style={{ marginTop: 6, fontSize: 13, color: C.t2 }}>“{r.reason}”</div>
+                {r.evidence && <div style={{ marginTop: 4, fontSize: 12, color: C.t2 }}>🔎 Verify with: {r.evidence}</div>}
+                <div style={{ marginTop: 6, fontSize: 12, color: r.contacted ? '#86efac' : C.amber }}>
+                  {r.contacted ? `📞 Says they contacted you via ${r.contactMethod || '—'} at ${r.contactedAt || '—'}` : '⚠ Did not confirm contacting you'}
+                  {r.contactConfirmedByManager === true && <b> · ✓ you confirmed</b>}
+                  {r.contactConfirmedByManager === false && <b style={{ color: C.red }}> · ✗ you said they did not</b>}
+                </div>
+                {(() => {
+                  const ev = evidenceFor(r);
+                  return (
+                    <div style={{ marginTop: 6, fontSize: 11.5, color: C.t3, lineHeight: 1.6 }}>
+                      Submitted {ev.submittedAt}{ev.daysLater > 0 ? <b style={{ color: C.amber }}> ({ev.daysLater} day{ev.daysLater !== 1 ? 's' : ''} after)</b> : ' (same day)'}
+                      {ev.typical && <> · usually checks in around <b>{ev.typical}</b> ({ev.samples} recent days){Math.abs(ev.diff) > 45 ? <b style={{ color: C.amber }}> — claimed time is {Math.abs(ev.diff)} min {ev.diff < 0 ? 'earlier' : 'later'} than usual</b> : ' — claimed time is in line'}</>}
+                    </div>
+                  );
+                })()}
+                {r.approvedTime && r.approvedTime !== r.time && <div style={{ marginTop: 4, fontSize: 12, color: C.green }}>Approved start time: <b>{r.approvedTime}</b> (claimed {r.time})</div>}
                 {r.managerComment && <div style={{ marginTop: 6, fontSize: 12, color: C.t2 }}>💬 {MANAGER_NAME}: {r.managerComment}</div>}
                 {r.status === 'pending' && (
                   <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
-                    <button className="btn btn-success btn-sm" onClick={() => { setDecide({ req: r, action: 'approved' }); setComment(''); }}>✓ Approve…</button>
-                    <button className="btn btn-danger btn-sm" onClick={() => { setDecide({ req: r, action: 'rejected' }); setComment(''); }}>✗ Reject…</button>
+                    <button className="btn btn-success btn-sm" onClick={() => { setDecide({ req: r, action: 'approved' }); setComment(''); setApprovedTime(r.time); setContactOk(null); }}>✓ Approve…</button>
+                    <button className="btn btn-danger btn-sm" onClick={() => { setDecide({ req: r, action: 'rejected' }); setComment(''); setContactOk(null); }}>✗ Reject…</button>
                   </div>
                 )}
               </div>
@@ -435,12 +491,23 @@ export function TimeIssuesPanel({ users, isManager, driveToken, lates, onApprove
         <Sheet title={decide.action === 'approved' ? 'Approve check-in time' : 'Reject request'} onClose={() => setDecide(null)}>
           <div style={{ fontSize: 13 }}><b>{userById[decide.req.userId]?.name}</b> — {dayLabel(decide.req.date)}, started <b>{decide.req.time}</b></div>
           <div style={{ fontSize: 12, color: C.t2, marginTop: 4 }}>Reason: “{decide.req.reason}”</div>
+          {decide.action === 'approved' && (
+            <>
+              <Label>Start time to record (change it if you don't accept their time)</Label>
+              <input type="time" className="form-input" style={{ width: '100%' }} value={approvedTime} onChange={e => setApprovedTime(e.target.value)} />
+            </>
+          )}
+          <Label>Did they contact you? {decide.req.contacted ? `(they say: ${decide.req.contactMethod} at ${decide.req.contactedAt})` : ''}</Label>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button className={`btn btn-sm ${contactOk === true ? 'btn-success' : 'btn-secondary'}`} onClick={() => setContactOk(true)}>✓ Yes, they contacted me</button>
+            <button className={`btn btn-sm ${contactOk === false ? 'btn-danger' : 'btn-secondary'}`} onClick={() => setContactOk(false)}>✗ No</button>
+          </div>
           <Label>Your comment {decide.action === 'rejected' ? '(required)' : '(optional)'}</Label>
           <textarea className="form-input" rows={3} style={{ width: '100%' }} value={comment} onChange={e => setComment(e.target.value)} placeholder="Visible to the engineer" />
-          {decide.action === 'approved' && <div style={{ fontSize: 11, color: C.t3, marginTop: 8 }}>Approving adds a confirmed check-in at {decide.req.time} to their timekeeping. It still counts towards the monthly total of {FLAG_THRESHOLD}.</div>}
+          {decide.action === 'approved' && <div style={{ fontSize: 11, color: C.t3, marginTop: 8 }}>Approving adds a confirmed check-in at {approvedTime || decide.req.time} to their timekeeping. It still counts towards the monthly total of {FLAG_THRESHOLD}.</div>}
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 }}>
             <button className="btn btn-secondary" onClick={() => setDecide(null)}>Cancel</button>
-            <button className={`btn ${decide.action === 'approved' ? 'btn-success' : 'btn-danger'}`} disabled={decide.action === 'rejected' && !comment.trim()} onClick={doDecision}>
+            <button className={`btn ${decide.action === 'approved' ? 'btn-success' : 'btn-danger'}`} disabled={contactOk === null || (decide.action === 'rejected' && !comment.trim()) || (decide.action === 'approved' && !approvedTime)} onClick={doDecision}>
               {decide.action === 'approved' ? '✓ Approve' : '✗ Reject'}
             </button>
           </div>
