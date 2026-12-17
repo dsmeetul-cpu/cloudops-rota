@@ -68,6 +68,10 @@ const FILES = {
   // NOTE: confirm this key name matches exactly what oncallplanning.js
   // actually calls driveReadBinary/driveWriteBinary with — rename here if not.
   oncallPlanning: 'OnCall Planning DS.xlsx',
+  // ── TimeIssues.js: "I forgot to check in" requests, manager approvals/comments,
+  // and the formal-email record (sent confirmations). Kept separate from
+  // timekeeping.json so it can never overwrite check-in data.
+  timeissues:   'timeissues.json',
 };
 
 let folderId = null;
