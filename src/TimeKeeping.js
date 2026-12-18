@@ -3743,7 +3743,7 @@ export default function TimeKeeping({
                             : ls ? <span style={{ fontSize: 11, color: '#22c55e' }}>✓</span>
                             : <span style={{ color: 'var(--text-muted)' }}>—</span>}
                         </td>
-                        <td style={{ maxWidth: 180 }}>
+                        <td style={{ maxWidth: 260, minWidth: 180 }}>
                           {e.lateReason ? (
                             <div style={{ fontSize: 11 }}>
                               <div style={{ color: 'var(--text-secondary)', marginBottom: 2 }}>{e.lateReason}</div>
@@ -3755,6 +3755,18 @@ export default function TimeKeeping({
                                       ✓ Confirm
                                     </button>
                               ) : ls?.status === 'late' ? <span style={{ color: '#f59e0b', fontSize: 10, fontWeight: 600 }}>⚠ Not confirmed</span> : null}
+
+                              {e.lateReason && (
+                                <div style={{ display: 'flex', gap: 4, alignItems: 'center', flexWrap: 'wrap', marginTop: 4 }}>
+                                  {e.lateReasonApproved === true ? <span style={{ color: '#34d399', fontSize: 10, fontWeight: 700 }}>✓ Reason approved</span>
+                                    : e.lateReasonApproved === false ? <span style={{ color: '#fca5a5', fontSize: 10, fontWeight: 700 }} title={e.lateReasonRejectedNote || ''}>✗ Reason rejected</span>
+                                    : <>
+                                        <span style={{ color: '#f59e0b', fontSize: 10, fontWeight: 700 }}>⏳ Needs decision</span>
+                                        <button className="btn btn-success btn-sm" style={{ padding: '1px 7px' }} onClick={() => upsertEntry(e.user.id, { ...e, lateReasonApproved: true })}>✓ Approve</button>
+                                        <button className="btn btn-danger btn-sm" style={{ padding: '1px 7px' }} onClick={() => openReviewEntry(e.user.id, e, (users || []).find(x => x.id === e.user.id))}>✗ Reject</button>
+                                      </>}
+                                </div>
+                              )}
                             </div>
                           ) : ls?.status === 'late' ? (
                             <span style={{ fontSize: 10, color: '#f59e0b' }}>⚠ No reason</span>
@@ -3784,6 +3796,9 @@ export default function TimeKeeping({
                         </td>
                         <td>
                           <div style={{ display: 'flex', gap: 4 }}>
+                            {(e.lateReason || (e.checkIn && computeLateStatus(e.checkIn, { userId: e.user.id, date: e.date, rota })?.status === 'late')) && (
+                              <button className="btn btn-secondary btn-sm" title="Review late entry — see reason, approve / reject" onClick={() => openReviewEntry(e.user.id, e, e.user)}>🔍 Review</button>
+                            )}
                             <button className="btn btn-secondary btn-sm" onClick={() => openEditEntry(e.user.id, e)}>✏</button>
                             <button className="btn btn-danger btn-sm" onClick={() => deleteEntry(e.user.id, e.id)}>🗑</button>
                           </div>
@@ -4021,6 +4036,18 @@ export default function TimeKeeping({
                                     ? <span style={{ color: '#34d399', fontSize: 10, fontWeight: 600 }}>✓ Confirmed</span>
                                     : <button className="btn btn-success btn-sm" onClick={() => confirmNotificationReceipt(engUserId, e.id)}>✓ Confirm</button>
                                 ) : <span style={{ color: '#f59e0b', fontSize: 10 }}>⚠ Not notified</span>}
+
+                              {e.lateReason && (
+                                <div style={{ display: 'flex', gap: 4, alignItems: 'center', flexWrap: 'wrap', marginTop: 4 }}>
+                                  {e.lateReasonApproved === true ? <span style={{ color: '#34d399', fontSize: 10, fontWeight: 700 }}>✓ Reason approved</span>
+                                    : e.lateReasonApproved === false ? <span style={{ color: '#fca5a5', fontSize: 10, fontWeight: 700 }} title={e.lateReasonRejectedNote || ''}>✗ Reason rejected</span>
+                                    : <>
+                                        <span style={{ color: '#f59e0b', fontSize: 10, fontWeight: 700 }}>⏳ Needs decision</span>
+                                        <button className="btn btn-success btn-sm" style={{ padding: '1px 7px' }} onClick={() => upsertEntry(engUserId, { ...e, lateReasonApproved: true })}>✓ Approve</button>
+                                        <button className="btn btn-danger btn-sm" style={{ padding: '1px 7px' }} onClick={() => openReviewEntry(engUserId, e, (users || []).find(x => x.id === engUserId))}>✗ Reject</button>
+                                      </>}
+                                </div>
+                              )}
                               </div>
                             ) : ls?.status === 'late'
                               ? <span style={{ fontSize: 10, color: '#f59e0b' }}>⚠ No reason</span>
@@ -4033,7 +4060,10 @@ export default function TimeKeeping({
                           </td>
                           <td>
                             <div style={{ display: 'flex', gap: 4 }}>
-                              <button className="btn btn-secondary btn-sm" onClick={() => openEditEntry(engUserId, e)}>✏</button>
+                              {(e.lateReason || (e.checkIn && computeLateStatus(e.checkIn, { userId: engUserId, date: e.date, rota })?.status === 'late')) && (
+                              <button className="btn btn-secondary btn-sm" title="Review late entry — see reason, approve / reject" onClick={() => openReviewEntry(engUserId, e, (users || []).find(x => x.id === engUserId))}>🔍 Review</button>
+                            )}
+                            <button className="btn btn-secondary btn-sm" onClick={() => openEditEntry(engUserId, e)}>✏</button>
                               <button className="btn btn-danger btn-sm" onClick={() => deleteEntry(engUserId, e.id)}>🗑</button>
                             </div>
                           </td>
