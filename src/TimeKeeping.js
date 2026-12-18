@@ -869,6 +869,84 @@ async function exportAnalyticsExcel(rows, from, to) {
   XLSX.writeFile(wb, `CloudOps-Analytics-${(from||'all')}-${(to||'now')}.xlsx`);
 }
 
+// ── Dashboard / analytics chart helpers ───────────────────────────────────────
+function LineChart({ labels, series, height = 170, yMax = 100, suffix = '%' }) {
+  const W = 640, H = height, pl = 34, pr = 12, pt = 12, pb = 24;
+  const n = labels.length;
+  if (n < 2) return <div style={{ padding: 30, textAlign: 'center', color: 'var(--text-muted)', fontSize: 12 }}>Not enough data for a trend yet</div>;
+  const x = i => pl + (i / (n - 1)) * (W - pl - pr);
+  const y = v => pt + (1 - Math.min(Math.max(v, 0), yMax) / yMax) * (H - pt - pb);
+  const step = Math.ceil(n / 9);
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 'auto', display: 'block' }}>
+      {[0, 0.25, 0.5, 0.75, 1].map(f => (
+        <g key={f}>
+          <line x1={pl} x2={W - pr} y1={y(yMax * f)} y2={y(yMax * f)} stroke="rgba(255,255,255,0.07)" strokeDasharray={f === 0 ? '' : '3 4'} />
+          <text x={pl - 6} y={y(yMax * f) + 3} textAnchor="end" fontSize="9" fill="#64748b">{Math.round(yMax * f)}{suffix}</text>
+        </g>
+      ))}
+      {labels.map((l, i) => i % step === 0 && (
+        <text key={i} x={x(i)} y={H - 6} textAnchor="middle" fontSize="9" fill="#64748b">{l}</text>
+      ))}
+      {series.map(s => {
+        let d = '', pen = false;
+        s.values.forEach((v, i) => {
+          if (v == null) { pen = false; return; }
+          d += `${pen ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)} `;
+          pen = true;
+        });
+        return (
+          <g key={s.name}>
+            <path d={d} fill="none" stroke={s.color} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+            {s.values.map((v, i) => v == null ? null : <circle key={i} cx={x(i)} cy={y(v)} r="3" fill={s.color}><title>{`${s.name}: ${v}${suffix} (${labels[i]})`}</title></circle>)}
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+function Panel({ title, sub, right, children, style }) {
+  return (
+    <div style={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 14, padding: '16px 18px', ...style }}>
+      {(title || right) && (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 12 }}>
+          <div>
+            <div style={{ fontSize: 13, fontWeight: 700 }}>{title}</div>
+            {sub && <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>{sub}</div>}
+          </div>
+          {right}
+        </div>
+      )}
+      {children}
+    </div>
+  );
+}
+
+function Tile({ label, value, sub, color, icon, onClick }) {
+  return (
+    <div onClick={onClick} style={{
+      position: 'relative', overflow: 'hidden', padding: '16px 18px', borderRadius: 14,
+      background: `linear-gradient(145deg, ${color}1f, rgba(255,255,255,0.02) 70%)`,
+      border: `1px solid ${color}40`, cursor: onClick ? 'pointer' : 'default',
+    }}>
+      <div style={{ position: 'absolute', right: 12, top: 8, fontSize: 28, opacity: 0.18 }}>{icon}</div>
+      <div style={{ fontSize: 10, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: 0.8 }}>{label}</div>
+      <div style={{ fontSize: 32, fontWeight: 800, color, fontFamily: 'DM Mono', lineHeight: 1.1, marginTop: 6 }}>{value}</div>
+      {sub && <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>{sub}</div>}
+    </div>
+  );
+}
+
+function HBar({ pct, color, markers = [] }) {
+  return (
+    <div style={{ position: 'relative', height: 8, background: 'rgba(255,255,255,0.07)', borderRadius: 6 }}>
+      <div style={{ width: `${Math.min(Math.max(pct, 0), 100)}%`, height: '100%', background: color, borderRadius: 6, transition: 'width .4s' }} />
+      {markers.map(m => <div key={m} style={{ position: 'absolute', left: `${m}%`, top: -2, bottom: -2, width: 1.5, background: 'rgba(255,255,255,0.35)' }} />)}
+    </div>
+  );
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // Main Component
 // ═════════════════════════════════════════════════════════════════════════════
@@ -945,6 +1023,9 @@ export default function TimeKeeping({
   // ── Manager: Attention tab state ──────────────────────────────────────────
   const [attentionFilter,  setAttentionFilter]  = useState('all');
   const [dismissedItems,   setDismissedItems]   = useState({});
+  const [attentionView,   setAttentionView]   = useState('list'); // 'list' (default) | 'cards'
+  const [anaSort,          setAnaSort]          = useState({ key: 'rtoCompliance', dir: 'asc' });
+  const [logPeriod,        setLogPeriod]        = useState('1'); // months: '1','3','6','9','12' or 'all'
   const [itemDetailId,     setItemDetailId]     = useState(null);
   const [formalEmailDraft, setFormalEmailDraft] = useState({});
   const [meetingMinutes,   setMeetingMinutes]   = useState({});
@@ -1300,6 +1381,15 @@ export default function TimeKeeping({
     (users || []).flatMap(u => userEntries(u.id).map(e => ({ ...e, user: u })))
       .sort((a, b) => (b.date || '').localeCompare(a.date || '')),
     [users, userEntries]);
+
+  // ── Log period filter (1 / 3 / 6 / 9 / 12 months or all) ───────────────────
+  const logCutoff = (() => {
+    if (logPeriod === 'all') return '';
+    const d = new Date(today + 'T12:00:00');
+    d.setMonth(d.getMonth() - parseInt(logPeriod, 10));
+    return localDateStr(d);
+  })();
+  const logRows = allEntriesLog.filter(e => !logCutoff || (e.date || '') >= logCutoff);
 
   // ── Mutations ───────────────────────────────────────────────────────────────
   // Pattern: keep a ref mirroring current timekeeping state so mutations can
@@ -2644,272 +2734,218 @@ export default function TimeKeeping({
       {/* ══ ATTENTION ══ */}
       {tab === 'attention' && (() => {
         const kindCfg = {
-          unconfirmed_notif: { label: '📩 Notifications',   color: '#f59e0b', bg: 'rgba(245,158,11,0.08)',  border: 'rgba(245,158,11,0.35)',  accent: '#f59e0b' },
-          pending_review:    { label: '⏳ Pending Review',  color: '#a78bfa', bg: 'rgba(167,139,250,0.07)', border: 'rgba(167,139,250,0.35)', accent: '#a78bfa' },
-          missing_reason:    { label: '⚠ No Reason',       color: '#ef4444', bg: 'rgba(239,68,68,0.06)',   border: 'rgba(239,68,68,0.35)',   accent: '#ef4444' },
-          missed_entry:      { label: '📅 Missed Entry',   color: '#fb923c', bg: 'rgba(251,146,60,0.06)',  border: 'rgba(251,146,60,0.35)',  accent: '#fb923c' },
+          unconfirmed_notif: { label: '📩 Notifications',   short: 'Notification', color: '#f59e0b', bg: 'rgba(245,158,11,0.08)',  border: 'rgba(245,158,11,0.35)' },
+          pending_review:    { label: '⏳ Pending Review',  short: 'Review',       color: '#a78bfa', bg: 'rgba(167,139,250,0.07)', border: 'rgba(167,139,250,0.35)' },
+          missing_reason:    { label: '⚠ No Reason',       short: 'No reason',    color: '#ef4444', bg: 'rgba(239,68,68,0.06)',   border: 'rgba(239,68,68,0.35)' },
+          missed_entry:      { label: '📅 Missed Entry',   short: 'Missed',       color: '#fb923c', bg: 'rgba(251,146,60,0.06)',  border: 'rgba(251,146,60,0.35)' },
         };
+        const active = i => !dismissedItems[i.entry.id];
         const counts = {
-          unconfirmed_notif: attentionItems.filter(i => i.kind === 'unconfirmed_notif' && !dismissedItems[i.entry.id]).length,
-          pending_review:    attentionItems.filter(i => i.kind === 'pending_review'    && !dismissedItems[i.entry.id]).length,
-          missing_reason:    attentionItems.filter(i => i.kind === 'missing_reason'    && !dismissedItems[i.entry.id]).length,
-          missed_entry:      attentionItems.filter(i => i.kind === 'missed_entry'      && !dismissedItems[i.entry.id]).length,
-          dismissed:         Object.values(dismissedItems).filter(Boolean).length,
+          unconfirmed_notif: attentionItems.filter(i => i.kind === 'unconfirmed_notif' && active(i)).length,
+          pending_review:    attentionItems.filter(i => i.kind === 'pending_review'    && active(i)).length,
+          missing_reason:    attentionItems.filter(i => i.kind === 'missing_reason'    && active(i)).length,
+          missed_entry:      attentionItems.filter(i => i.kind === 'missed_entry'      && active(i)).length,
+          dismissed:         attentionItems.filter(i => dismissedItems[i.entry.id]).length,
         };
         const totalActive = counts.unconfirmed_notif + counts.pending_review + counts.missing_reason + counts.missed_entry;
-
         const visibleItems = attentionItems.filter(i => {
-          const isDismissed = dismissedItems[i.entry.id];
-          if (attentionFilter === 'dismissed') return isDismissed;
-          if (isDismissed) return false;
-          if (attentionFilter === 'all') return true;
-          return i.kind === attentionFilter;
-        });
+          const dis = dismissedItems[i.entry.id];
+          if (attentionFilter === 'dismissed') return dis;
+          if (dis) return false;
+          return attentionFilter === 'all' || i.kind === attentionFilter;
+        }).sort((a, b) => (b.entry.date || '').localeCompare(a.entry.date || ''));
 
+        const dismissAll = () => {
+          if (visibleItems.length === 0) return;
+          if (!window.confirm(`Dismiss all ${visibleItems.length} item${visibleItems.length !== 1 ? 's' : ''} shown?`)) return;
+          setDismissedItems(d => { const n = { ...d }; visibleItems.forEach(i => { n[i.entry.id] = true; }); return n; });
+        };
+        const restoreAll = () => {
+          setDismissedItems(d => { const n = { ...d }; visibleItems.forEach(i => { delete n[i.entry.id]; }); return n; });
+        };
+
+        const detailFor = ({ kind, entry: e }) => {
+          if (kind === 'missed_entry') return <span style={{ color: '#fb923c' }}>No entry logged for this day</span>;
+          if (kind === 'missing_reason') return <span style={{ color: '#fca5a5' }}>Late but no reason given</span>;
+          return (
+            <span>
+              {e.lateReason && <em style={{ color: 'var(--text-secondary)' }}>“{e.lateReason}”</em>}
+              <span style={{ marginLeft: e.lateReason ? 8 : 0, color: e.lateNotifiedManager ? '#fcd34d' : '#94a3b8', fontWeight: 600, fontSize: 11 }}>
+                {e.lateNotifiedManager ? '📩 claims they told you' : 'did not notify you'}
+              </span>
+              {e.confirmedFormalEmail && <span style={{ marginLeft: 8, color: '#34d399', fontSize: 11, fontWeight: 600 }}>✓ formal email</span>}
+            </span>
+          );
+        };
+
+        const actionsFor = (item, dis) => {
+          const { user: u, entry: e, kind } = item;
+          return (
+            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-end' }}>
+              {!dis && kind === 'unconfirmed_notif' && (<>
+                <button className="btn btn-success btn-sm" onClick={() => confirmNotificationReceipt(u.id, e.id)}>✓ Confirm</button>
+                <button className="btn btn-danger btn-sm" onClick={() => upsertEntry(u.id, { ...e, managerConfirmedNotification: false })}>✗ Deny</button>
+                <button className="btn btn-secondary btn-sm" onClick={() => openReviewEntry(u.id, e, u)}>🔍</button>
+              </>)}
+              {!dis && kind === 'pending_review' && (<>
+                <button className="btn btn-success btn-sm" onClick={() => upsertEntry(u.id, { ...e, lateReasonApproved: true })}>✓ Approve</button>
+                <button className="btn btn-danger btn-sm" onClick={() => { setInlineRejectId(e.id); setInlineRejectNote(''); setItemDetailId(e.id); }}>✗ Reject</button>
+                <button className="btn btn-secondary btn-sm" onClick={() => openReviewEntry(u.id, e, u)}>🔍</button>
+              </>)}
+              {!dis && kind === 'missing_reason' && <button className="btn btn-secondary btn-sm" onClick={() => openEditEntry(u.id, e)}>✏ Open</button>}
+              {!dis && kind === 'missed_entry' && <button className="btn btn-secondary btn-sm" onClick={() => openNewLog(u.id)}>+ Log</button>}
+              {dis
+                ? <button className="btn btn-secondary btn-sm" onClick={() => setDismissedItems(d => { const n = { ...d }; delete n[e.id]; return n; })}>↩ Restore</button>
+                : <button className="btn btn-secondary btn-sm" style={{ color: 'var(--text-muted)' }} onClick={() => setDismissedItems(d => ({ ...d, [e.id]: true }))}>Dismiss</button>}
+              <button className="btn btn-secondary btn-sm" title="Notes / formal email / minutes" onClick={() => setItemDetailId(id => id === e.id ? null : e.id)}>{itemDetailId === e.id ? '▲' : '▼'}</button>
+            </div>
+          );
+        };
+
+        const expandedPanel = (item) => {
+          const { user: u, entry: e } = item;
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {inlineRejectId === e.id && (
+                <div>
+                  <textarea className="textarea" rows={2} placeholder="Reason for rejection (shown to engineer)…" value={inlineRejectNote}
+                    onChange={ev => setInlineRejectNote(ev.target.value)} style={{ fontSize: 12, marginBottom: 6 }} />
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button className="btn btn-danger btn-sm" disabled={!inlineRejectNote.trim()} onClick={() => {
+                      upsertEntry(u.id, { ...e, lateReasonApproved: false, lateReasonRejectedNote: inlineRejectNote.trim() });
+                      setInlineRejectId(null); setInlineRejectNote('');
+                    }}>Confirm Reject</button>
+                    <button className="btn btn-secondary btn-sm" onClick={() => { setInlineRejectId(null); setInlineRejectNote(''); }}>Cancel</button>
+                  </div>
+                </div>
+              )}
+              <div>
+                <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 6 }}>📧 Formal email</div>
+                <textarea className="textarea" rows={3} placeholder="Paste or draft the formal email…" value={formalEmailDraft[e.id] || ''}
+                  onChange={ev => setFormalEmailDraft(d => ({ ...d, [e.id]: ev.target.value }))} style={{ fontSize: 12 }} />
+              </div>
+              <div>
+                <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 6 }}>📋 Meeting minutes</div>
+                <textarea className="textarea" rows={3} placeholder="Key points from any 1-to-1 or meeting…" value={meetingMinutes[e.id] || ''}
+                  onChange={ev => setMeetingMinutes(d => ({ ...d, [e.id]: ev.target.value }))} style={{ fontSize: 12 }} />
+              </div>
+              {(e.formalEmailNote || e.meetingMinutes) && (
+                <div style={{ fontSize: 11, color: '#34d399' }}>✓ Saved to this entry{e.formalEmailNote ? ' · email on record' : ''}{e.meetingMinutes ? ' · minutes on record' : ''}</div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button className="btn btn-primary btn-sm" disabled={e._isMissed || (!formalEmailDraft[e.id] && !meetingMinutes[e.id])} onClick={() => {
+                  upsertEntry(u.id, { ...e, formalEmailNote: formalEmailDraft[e.id] || e.formalEmailNote || '', meetingMinutes: meetingMinutes[e.id] || e.meetingMinutes || '' });
+                }}>{e._isMissed ? 'Log entry first to save notes' : '💾 Save notes'}</button>
+              </div>
+            </div>
+          );
+        };
+
+        const dismissedView = attentionFilter === 'dismissed';
         return (
           <div>
-            {/* ── Summary stat chips ── */}
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 16 }}>
-              {totalActive === 0 && attentionFilter !== 'dismissed' ? (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 18px',
-                  borderRadius: 20, background: 'rgba(16,185,129,0.1)', border: '1px solid rgba(16,185,129,0.3)',
-                  color: '#34d399', fontWeight: 700, fontSize: 13 }}>
-                  ✅ All clear — nothing needs attention
-                </div>
-              ) : Object.entries(counts).filter(([k]) => k !== 'dismissed').map(([kind, cnt]) => {
-                const cfg = kindCfg[kind];
-                const active = attentionFilter === kind;
-                return cnt > 0 ? (
-                  <button key={kind} onClick={() => setAttentionFilter(active ? 'all' : kind)}
-                    style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '7px 14px',
-                      borderRadius: 20, cursor: 'pointer', fontWeight: 700, fontSize: 12,
-                      background: active ? cfg.bg : 'rgba(255,255,255,0.04)',
-                      border: `1px solid ${active ? cfg.border : 'var(--border)'}`,
-                      color: active ? cfg.color : 'var(--text-muted)', transition: 'all 0.15s' }}>
-                    {cfg.label}
-                    <span style={{ background: active ? cfg.color : 'rgba(255,255,255,0.1)',
-                      color: active ? '#000' : 'var(--text-secondary)', borderRadius: 20,
-                      padding: '1px 7px', fontSize: 10, fontWeight: 800 }}>{cnt}</span>
+            {/* toolbar */}
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 14 }}>
+              {totalActive === 0 && !dismissedView ? (
+                <div style={{ padding: '8px 16px', borderRadius: 20, background: 'rgba(16,185,129,0.1)', border: '1px solid rgba(16,185,129,0.3)', color: '#34d399', fontWeight: 700, fontSize: 13 }}>✅ All clear — nothing needs attention</div>
+              ) : Object.entries(counts).filter(([k, c]) => k !== 'dismissed' && c > 0).map(([kind, cnt]) => {
+                const cfg = kindCfg[kind]; const on = attentionFilter === kind;
+                return (
+                  <button key={kind} onClick={() => setAttentionFilter(on ? 'all' : kind)} style={{
+                    display: 'flex', alignItems: 'center', gap: 6, padding: '6px 13px', borderRadius: 20, cursor: 'pointer', fontWeight: 700, fontSize: 12,
+                    background: on ? cfg.bg : 'rgba(255,255,255,0.04)', border: `1px solid ${on ? cfg.border : 'var(--border)'}`, color: on ? cfg.color : 'var(--text-muted)',
+                  }}>{cfg.label}
+                    <span style={{ background: on ? cfg.color : 'rgba(255,255,255,0.1)', color: on ? '#000' : 'var(--text-secondary)', borderRadius: 20, padding: '1px 7px', fontSize: 10, fontWeight: 800 }}>{cnt}</span>
                   </button>
-                ) : null;
+                );
               })}
-              {/* Filter pills row */}
-              <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
-                <button onClick={() => setAttentionFilter('all')}
-                  className={`btn btn-sm ${attentionFilter === 'all' ? 'btn-primary' : 'btn-secondary'}`}>All ({totalActive})</button>
+              <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden' }}>
+                  {[['list', '☰ List'], ['cards', '▦ Cards']].map(([v, l]) => (
+                    <button key={v} onClick={() => setAttentionView(v)} style={{ padding: '6px 12px', border: 'none', cursor: 'pointer', fontSize: 12, fontWeight: 700,
+                      background: attentionView === v ? 'rgba(99,102,241,0.25)' : 'transparent', color: attentionView === v ? '#a5b4fc' : 'var(--text-secondary)' }}>{l}</button>
+                  ))}
+                </div>
+                <button onClick={() => setAttentionFilter('all')} className={`btn btn-sm ${attentionFilter === 'all' ? 'btn-primary' : 'btn-secondary'}`}>Active ({totalActive})</button>
                 {counts.dismissed > 0 && (
-                  <button onClick={() => setAttentionFilter(attentionFilter === 'dismissed' ? 'all' : 'dismissed')}
-                    className={`btn btn-sm ${attentionFilter === 'dismissed' ? 'btn-primary' : 'btn-secondary'}`}>
-                    Dismissed ({counts.dismissed})
-                  </button>
+                  <button onClick={() => setAttentionFilter(dismissedView ? 'all' : 'dismissed')} className={`btn btn-sm ${dismissedView ? 'btn-primary' : 'btn-secondary'}`}>Dismissed ({counts.dismissed})</button>
                 )}
+                {visibleItems.length > 0 && (dismissedView
+                  ? <button className="btn btn-secondary btn-sm" onClick={restoreAll}>↩ Restore all ({visibleItems.length})</button>
+                  : <button className="btn btn-danger btn-sm" onClick={dismissAll}>✕ Dismiss all ({visibleItems.length})</button>)}
               </div>
             </div>
 
-            {/* ── Item cards ── */}
             {visibleItems.length === 0 ? (
               <div style={{ textAlign: 'center', padding: '50px 20px', color: 'var(--text-muted)' }}>
                 <div style={{ fontSize: 32, marginBottom: 10 }}>✅</div>
-                <div style={{ fontSize: 14, fontWeight: 600 }}>
-                  {attentionFilter === 'dismissed' ? 'No dismissed items' : 'Nothing in this category'}
-                </div>
+                <div style={{ fontSize: 14, fontWeight: 600 }}>{dismissedView ? 'No dismissed items' : 'Nothing in this category'}</div>
+              </div>
+            ) : attentionView === 'list' ? (
+              <div className="card" style={{ padding: 0, overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
+                  <thead>
+                    <tr style={{ background: 'rgba(255,255,255,0.03)', borderBottom: '2px solid var(--border)' }}>
+                      {['Engineer', 'Date', 'Type', 'Check-in', 'Details', ''].map((h, i) => (
+                        <th key={i} style={{ padding: '10px 12px', textAlign: i === 5 ? 'right' : 'left', fontSize: 10.5, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: 0.6 }}>{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleItems.map(item => {
+                      const { user: u, entry: e, kind } = item;
+                      const cfg = kindCfg[kind]; const dis = !!dismissedItems[e.id];
+                      const ls = e.checkIn ? computeLateStatus(e.checkIn, { userId: u.id, date: e.date, rota }) : null;
+                      const open = itemDetailId === e.id;
+                      return (
+                        <React.Fragment key={e.id}>
+                          <tr style={{ borderBottom: open ? 'none' : '1px solid var(--border)', borderLeft: `3px solid ${dis ? '#475569' : cfg.color}`, opacity: dis ? 0.6 : 1 }}>
+                            <td style={{ padding: '9px 12px', whiteSpace: 'nowrap' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}><Avatar user={u} size={26} /><span style={{ fontWeight: 600 }}>{u.name}</span></div>
+                            </td>
+                            <td style={{ padding: '9px 12px', fontFamily: 'DM Mono', fontSize: 11.5, whiteSpace: 'nowrap' }}>{fmtDate(e.date)}</td>
+                            <td style={{ padding: '9px 12px' }}>
+                              <span style={{ fontSize: 10.5, fontWeight: 700, padding: '2px 9px', borderRadius: 20, background: cfg.bg, color: cfg.color, border: `1px solid ${cfg.border}`, whiteSpace: 'nowrap' }}>{cfg.short}</span>
+                            </td>
+                            <td style={{ padding: '9px 12px', fontFamily: 'DM Mono', fontSize: 11.5, whiteSpace: 'nowrap' }}>
+                              {e.checkIn ? <><span style={{ color: '#6ee7b7' }}>{e.checkIn}</span>{ls?.status === 'late' && <span style={{ color: '#fca5a5', marginLeft: 6 }}>⏰ {ls.label}</span>}</> : <span style={{ color: 'var(--text-muted)' }}>—</span>}
+                            </td>
+                            <td style={{ padding: '9px 12px', maxWidth: 380, fontSize: 12 }}>{detailFor(item)}</td>
+                            <td style={{ padding: '9px 12px' }}>{actionsFor(item, dis)}</td>
+                          </tr>
+                          {open && (
+                            <tr style={{ borderBottom: '1px solid var(--border)', borderLeft: `3px solid ${cfg.color}` }}>
+                              <td colSpan={6} style={{ padding: '4px 16px 14px', background: 'rgba(0,0,0,0.15)' }}>{expandedPanel(item)}</td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                {visibleItems.map(({ user: u, entry: e, kind }) => {
-                  const cfg = kindCfg[kind] || kindCfg.missed_entry;
-                  const isDismissed = dismissedItems[e.id];
-                  const isExpanded  = itemDetailId === e.id;
+                {visibleItems.map(item => {
+                  const { user: u, entry: e, kind } = item;
+                  const cfg = kindCfg[kind]; const dis = !!dismissedItems[e.id];
                   const ls = e.checkIn ? computeLateStatus(e.checkIn, { userId: u.id, date: e.date, rota }) : null;
-                  const isRejectingThis = inlineRejectId === e.id;
-
                   return (
-                    <div key={e.id} style={{
-                      borderRadius: 12, overflow: 'hidden',
-                      border: `1px solid ${isDismissed ? 'var(--border)' : cfg.border}`,
-                      borderLeft: `4px solid ${isDismissed ? '#475569' : cfg.accent}`,
-                      background: isDismissed ? 'rgba(255,255,255,0.02)' : cfg.bg,
-                      opacity: isDismissed ? 0.65 : 1,
-                    }}>
-                      {/* Card header */}
-                      <div style={{ padding: '13px 16px', display: 'flex', alignItems: 'flex-start',
-                        justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                        {/* Left: avatar + info */}
-                        <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start', flex: 1, minWidth: 0 }}>
+                    <div key={e.id} style={{ borderRadius: 12, overflow: 'hidden', border: `1px solid ${dis ? 'var(--border)' : cfg.border}`, borderLeft: `4px solid ${dis ? '#475569' : cfg.color}`, background: dis ? 'rgba(255,255,255,0.02)' : cfg.bg, opacity: dis ? 0.65 : 1 }}>
+                      <div style={{ padding: '13px 16px', display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', gap: 12, flex: 1, minWidth: 0 }}>
                           <Avatar user={u} size={38} />
-                          <div style={{ flex: 1, minWidth: 0 }}>
-                            <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 2 }}>
-                              {u.name}
-                              <span style={{ marginLeft: 8, fontFamily: 'DM Mono', fontSize: 11,
-                                color: 'var(--text-muted)', fontWeight: 400 }}>{u.id}</span>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 14, fontWeight: 700 }}>{u.name} <span style={{ fontFamily: 'DM Mono', fontSize: 11, color: 'var(--text-muted)', fontWeight: 400 }}>{u.id}</span></div>
+                            <div style={{ fontSize: 12, color: 'var(--text-muted)', margin: '2px 0 6px' }}>
+                              {fmtDate(e.date)}{e.checkIn && <> · In <span style={{ fontFamily: 'DM Mono', color: '#6ee7b7' }}>{e.checkIn}</span></>}{ls?.status === 'late' && <span style={{ marginLeft: 8, color: '#fca5a5', fontWeight: 600 }}>⏰ {ls.label}</span>}
                             </div>
-                            <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 6 }}>
-                              {fmtDate(e.date)}
-                              {e.checkIn && <span style={{ marginLeft: 8 }}>· In <span style={{ fontFamily: 'DM Mono', color: '#6ee7b7' }}>{e.checkIn}</span></span>}
-                              {ls && <span style={{ marginLeft: 8, color: '#fca5a5', fontWeight: 600 }}>⏰ {ls.label}</span>}
-                            </div>
-
-                            {/* Kind-specific detail */}
-                            {kind === 'unconfirmed_notif' && (
-                              <div style={{ fontSize: 12 }}>
-                                <span style={{ color: '#fcd34d', fontWeight: 600 }}>📩 Claims they notified you</span>
-                                {e.lateReason && (
-                                  <div style={{ marginTop: 5, padding: '5px 9px', borderRadius: 6,
-                                    background: 'rgba(255,255,255,0.04)', fontSize: 11, color: 'var(--text-secondary)' }}>
-                                    Reason: {e.lateReason}
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                            {kind === 'pending_review' && (
-                              <div style={{ fontSize: 12 }}>
-                                {e.lateReason && (
-                                  <div style={{ padding: '5px 9px', borderRadius: 6, marginBottom: 5,
-                                    background: 'rgba(167,139,250,0.1)', color: '#c4b5fd', fontStyle: 'italic' }}>
-                                    "{e.lateReason}"
-                                  </div>
-                                )}
-                                <span style={{ color: e.lateNotifiedManager ? '#f59e0b' : '#94a3b8', fontWeight: 600 }}>
-                                  {e.lateNotifiedManager ? '📩 Claims they notified you' : 'Did not claim to notify you'}
-                                </span>
-                                {e.confirmedFormalEmail && (
-                                  <span style={{ marginLeft: 8, color: '#34d399', fontWeight: 600 }}>✓ Formal email acknowledged</span>
-                                )}
-                              </div>
-                            )}
-                            {kind === 'missing_reason' && (
-                              <div style={{ fontSize: 12, color: '#fca5a5', fontWeight: 600 }}>⚠ Late but no reason given</div>
-                            )}
-                            {kind === 'missed_entry' && (
-                              <div style={{ fontSize: 12, color: '#fb923c', fontWeight: 600 }}>📅 No entry logged for this day</div>
-                            )}
-
-                            {/* Inline reject form */}
-                            {isRejectingThis && (
-                              <div style={{ marginTop: 10 }}>
-                                <textarea className="textarea" rows={2}
-                                  placeholder="Reason for rejection (shown to engineer)…"
-                                  value={inlineRejectNote}
-                                  onChange={ev => setInlineRejectNote(ev.target.value)}
-                                  style={{ fontSize: 12, marginBottom: 6 }} />
-                                <div style={{ display: 'flex', gap: 6 }}>
-                                  <button className="btn btn-danger btn-sm"
-                                    disabled={!inlineRejectNote.trim()}
-                                    onClick={() => {
-                                      upsertEntry(u.id, { ...e, lateReasonApproved: false, lateReasonRejectedNote: inlineRejectNote.trim() });
-                                      setInlineRejectId(null); setInlineRejectNote('');
-                                    }}>Confirm Reject</button>
-                                  <button className="btn btn-secondary btn-sm"
-                                    onClick={() => { setInlineRejectId(null); setInlineRejectNote(''); }}>Cancel</button>
-                                </div>
-                              </div>
-                            )}
+                            <div style={{ fontSize: 12 }}>{detailFor(item)}</div>
                           </div>
                         </div>
-
-                        {/* Right: action buttons */}
-                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', flexShrink: 0 }}>
-                          {!isDismissed && kind === 'unconfirmed_notif' && (
-                            <>
-                              <button className="btn btn-success btn-sm"
-                                onClick={() => confirmNotificationReceipt(u.id, e.id)}>✓ Confirm</button>
-                              <button className="btn btn-danger btn-sm"
-                                onClick={() => { upsertEntry(u.id, { ...e, managerConfirmedNotification: false }); }}>✗ Deny</button>
-                              <button className="btn btn-secondary btn-sm"
-                                onClick={() => openReviewEntry(u.id, e, u)}>🔍 Full Review</button>
-                            </>
-                          )}
-                          {!isDismissed && kind === 'pending_review' && (
-                            <>
-                              <button className="btn btn-success btn-sm"
-                                onClick={() => upsertEntry(u.id, { ...e, lateReasonApproved: true })}>✓ Approve</button>
-                              <button className="btn btn-danger btn-sm"
-                                onClick={() => { setInlineRejectId(e.id); setInlineRejectNote(''); }}>✗ Reject</button>
-                              <button className="btn btn-secondary btn-sm"
-                                onClick={() => openReviewEntry(u.id, e, u)}>🔍 Full Review</button>
-                            </>
-                          )}
-                          {!isDismissed && kind === 'missing_reason' && (
-                            <button className="btn btn-secondary btn-sm"
-                              onClick={() => openEditEntry(u.id, e)}>✏ Open Entry</button>
-                          )}
-                          {!isDismissed && kind === 'missed_entry' && (
-                            <button className="btn btn-secondary btn-sm"
-                              onClick={() => openNewLog(u.id)}>+ Log Entry</button>
-                          )}
-                          {/* Dismiss / Restore */}
-                          {isDismissed ? (
-                            <button className="btn btn-secondary btn-sm"
-                              onClick={() => setDismissedItems(d => { const n={...d}; delete n[e.id]; return n; })}>↩ Restore</button>
-                          ) : (
-                            <button className="btn btn-secondary btn-sm" style={{ color: 'var(--text-muted)' }}
-                              onClick={() => setDismissedItems(d => ({ ...d, [e.id]: true }))}>Dismiss</button>
-                          )}
-                          {/* Expand toggle */}
-                          <button className="btn btn-secondary btn-sm"
-                            onClick={() => setItemDetailId(id => id === e.id ? null : e.id)}
-                            title="Notes / formal email / meeting minutes">
-                            {isExpanded ? '▲' : '▼'}
-                          </button>
-                        </div>
+                        <div style={{ flexShrink: 0 }}>{actionsFor(item, dis)}</div>
                       </div>
-
-                      {/* Expandable notes panel */}
-                      {isExpanded && (
-                        <div style={{ padding: '12px 16px', borderTop: `1px solid ${cfg.border}`,
-                          background: 'rgba(0,0,0,0.15)', display: 'flex', flexDirection: 'column', gap: 12 }}>
-
-                          {/* Formal email */}
-                          <div>
-                            <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)',
-                              textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 6 }}>
-                              📧 Formal Email (paste or draft here)
-                            </div>
-                            <textarea className="textarea" rows={4}
-                              placeholder="Paste or draft the formal email you sent / plan to send to this engineer…"
-                              value={formalEmailDraft[e.id] || ''}
-                              onChange={ev => setFormalEmailDraft(d => ({ ...d, [e.id]: ev.target.value }))}
-                              style={{ fontSize: 12 }} />
-                          </div>
-
-                          {/* Meeting minutes */}
-                          <div>
-                            <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)',
-                              textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 6 }}>
-                              📋 Meeting Minutes
-                            </div>
-                            <textarea className="textarea" rows={3}
-                              placeholder="Record key points from any 1-to-1 or disciplinary meeting…"
-                              value={meetingMinutes[e.id] || ''}
-                              onChange={ev => setMeetingMinutes(d => ({ ...d, [e.id]: ev.target.value }))}
-                              style={{ fontSize: 12 }} />
-                          </div>
-
-                          {/* Saved notes readback */}
-                          {(e.formalEmailNote || e.meetingMinutes) && (
-                            <div style={{ fontSize: 11, color: '#34d399' }}>
-                              ✓ Notes previously saved to this entry
-                              {e.formalEmailNote && <span> · Email on record</span>}
-                              {e.meetingMinutes   && <span> · Meeting minutes on record</span>}
-                            </div>
-                          )}
-
-                          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                            <button className="btn btn-primary btn-sm"
-                              disabled={!formalEmailDraft[e.id] && !meetingMinutes[e.id]}
-                              onClick={() => {
-                                if (e._isMissed) return; // can't save to a virtual entry
-                                upsertEntry(u.id, {
-                                  ...e,
-                                  formalEmailNote: formalEmailDraft[e.id] || e.formalEmailNote || '',
-                                  meetingMinutes:  meetingMinutes[e.id]   || e.meetingMinutes  || '',
-                                });
-                              }}>
-                              {e._isMissed ? 'Log entry first to save notes' : '💾 Save notes to entry'}
-                            </button>
-                          </div>
-                        </div>
-                      )}
+                      {itemDetailId === e.id && <div style={{ padding: '12px 16px', borderTop: `1px solid ${cfg.border}`, background: 'rgba(0,0,0,0.15)' }}>{expandedPanel(item)}</div>}
                     </div>
                   );
                 })}
@@ -2920,232 +2956,456 @@ export default function TimeKeeping({
       })()}
 
       {/* ══ DASHBOARD ══ */}
-      {tab === 'dashboard' && (
-        <div>
-          {/* Attention shortcut banner — only shown when items exist */}
-          {attentionItems.length > 0 && (
-            <div style={{ marginBottom: 20, padding: '12px 16px', borderRadius: 10, cursor: 'pointer',
-              background: 'rgba(245,158,11,0.08)', border: '1px solid rgba(245,158,11,0.3)',
-              display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
-              onClick={() => setTab('attention')}>
-              <span style={{ fontSize: 13, fontWeight: 700, color: '#fcd34d' }}>
-                🔔 {attentionItems.length} item{attentionItems.length !== 1 ? 's' : ''} need your attention
-              </span>
-              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>View all →</span>
+      {tab === 'dashboard' && (() => {
+        const emap = {};
+        engineers.forEach(u => { emap[u.id] = userEntries(u.id); });
+        const dayState = (u, d) => {
+          if (isBankHoliday(d, bh))            return { k: 'bh' };
+          if (isOnHoliday(d, u.id, holidays))  return { k: 'leave' };
+          if (isOnToil(d, u.id, toil))         return { k: 'toil' };
+          const e = (emap[u.id] || []).find(x => x.date === d && x.checkIn);
+          if (!e) return { k: d > today ? 'future' : 'none' };
+          const st = normStatus(e.status);
+          const late = st === 'office' && computeLateStatus(e.checkIn, { userId: u.id, date: d, rota })?.status === 'late';
+          return { k: st === 'wfh' ? 'wfh' : st === 'absent' ? 'absent' : 'office', e, late };
+        };
+        const weekend = !isWeekday(today);
+        const todayRows = engineers.map(u => ({ u, s: dayState(u, today), overdue: noCheckInAlerts.some(a => a.id === u.id) }));
+        const inOffice = todayRows.filter(r => r.s.k === 'office');
+        const inWfh    = todayRows.filter(r => r.s.k === 'wfh');
+        const away     = todayRows.filter(r => ['leave', 'toil', 'bh'].includes(r.s.k));
+        const notIn    = todayRows.filter(r => !weekend && ['none', 'absent'].includes(r.s.k));
+        const lateNow  = todayRows.filter(r => r.s.late);
+        const expected = todayRows.length - away.length;
+        const checkedIn = inOffice.length + inWfh.length;
+        const attnCount = attentionItems.filter(i => !dismissedItems[i.entry.id]).length;
+
+        const hour = parseInt(liveTime.slice(0, 2), 10);
+        const greet = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+
+        // current week matrix
+        const weekDays = getAllWeekdays(curWeekStart);
+        const DOW = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+        const dayCounts = weekDays.map(d => {
+          const c = { office: 0, wfh: 0, away: 0, none: 0 };
+          engineers.forEach(u => {
+            const k = dayState(u, d).k;
+            if (k === 'office') c.office++; else if (k === 'wfh') c.wfh++;
+            else if (['leave', 'toil', 'bh'].includes(k)) c.away++; else if (k === 'none') c.none++;
+          });
+          return c;
+        });
+        const maxDay = Math.max(1, engineers.length);
+
+        // 8-week trend
+        const trendWeeks = Array.from({ length: 8 }, (_, i) => addDays(curWeekStart, -7 * (7 - i)));
+        const trend = trendWeeks.map(ws => {
+          const st = engineers.map(u => getUserStats(u.id, ws, addDays(ws, 4) > today ? today : addDays(ws, 4)));
+          const act = st.filter(s => s.totalWorkdays > 0);
+          const rto = act.length ? Math.round(act.reduce((a, s) => a + s.rtoCompliance, 0) / act.length) : null;
+          const on = st.reduce((a, s) => a + s.onTimeDays, 0), lt = st.reduce((a, s) => a + s.lateArrivals.length, 0);
+          return { label: new Date(ws + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }), rto, punct: on + lt > 0 ? Math.round(on / (on + lt) * 100) : null };
+        });
+        const teamRto = weekStats.length ? Math.round(weekStats.reduce((a, w) => a + w.stats.rtoCompliance, 0) / weekStats.length) : 0;
+        const rtoCol = v => v >= 80 ? '#22c55e' : v < 60 ? '#ef4444' : '#f59e0b';
+
+        // 30-day punctuality
+        const punct = engineers.map(u => {
+          const s = getUserStats(u.id, addDays(today, -29), today);
+          const tot = s.onTimeDays + s.lateArrivals.length;
+          return { u, late: s.lateArrivals.length, streak: s.maxLateStreak, pct: tot ? Math.round(s.onTimeDays / tot * 100) : 100, rto: s.rtoCompliance };
+        }).sort((a, b) => a.pct - b.pct);
+
+        // devices
+        const dev = { desktop: 0, mobile: 0, tablet: 0 };
+        todayRows.forEach(r => { const d = r.s.e?.device; if (d && dev[d] !== undefined) dev[d]++; });
+        const devTotal = dev.desktop + dev.mobile + dev.tablet;
+
+        const chip = (r, tone) => (
+          <div key={r.u.id} title={r.s.late ? 'Late' : ''} style={{
+            display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', borderRadius: 10,
+            background: 'rgba(255,255,255,0.04)', border: `1px solid ${r.s.late ? 'rgba(239,68,68,0.45)' : 'var(--border)'}`,
+          }}>
+            <Avatar user={r.u} size={26} />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{r.u.name}</div>
+              <div style={{ fontSize: 10, color: tone, fontFamily: 'DM Mono' }}>
+                {r.s.e?.checkIn ? `in ${r.s.e.checkIn}${r.s.e.checkOut ? ` · out ${r.s.e.checkOut}` : ''}` :
+                  r.s.k === 'leave' ? 'On leave' : r.s.k === 'toil' ? 'TOIL' : r.s.k === 'bh' ? 'Bank holiday' : r.overdue ? 'Overdue' : 'Not in yet'}
+              </div>
             </div>
-          )}
-
-          {/* This-week RTO per engineer */}
-          <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: 1, marginBottom: 12 }}>
-            This Week — RTO Compliance ({curWeekStart} → {addDays(curWeekStart, 4)})
+            {r.s.late && <span style={{ fontSize: 10, fontWeight: 700, color: '#fca5a5' }}>⏰ late</span>}
+            {r.s.e?.device && <span style={{ fontSize: 12 }}>{DEVICE_META[r.s.e.device]?.icon}</span>}
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 12, marginBottom: 24 }}>
-            {weekStats.map(({ user: u, stats: s }) => {
-              const rtoOk = s.officeDays >= RTO_DAYS_REQUIRED;
-              return (
-                <div key={u.id} className="card" style={{ borderLeft: `3px solid ${rtoOk ? '#10b981' : '#ef4444'}` }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                      <Avatar user={u} size={32} />
-                      <div>
-                        <div style={{ fontSize: 13, fontWeight: 600 }}>{u.name}</div>
-                        <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{u.id}</div>
-                      </div>
-                    </div>
-                    <Donut pct={s.rtoCompliance} color={rtoOk ? '#22c55e' : '#ef4444'} size={52} label="RTO" />
-                  </div>
-                  <div style={{ display: 'flex', gap: 10 }}>
-                    <MiniBar value={s.officeDays}        max={5} color="#22c55e" label="Office" />
-                    <MiniBar value={s.wfhDays}           max={5} color="#60a5fa" label="WFH" />
-                    <MiniBar value={s.absentDays}        max={5} color="#ef4444" label="Absent" />
-                    <MiniBar value={s.lateArrivals.length} max={5} color="#f59e0b" label="Late" />
-                  </div>
-                  {!rtoOk && (
-                    <div style={{ marginTop: 10, fontSize: 11, color: '#fca5a5',
-                      background: 'rgba(239,68,68,0.08)', borderRadius: 6, padding: '5px 10px',
-                      border: '1px solid rgba(239,68,68,0.2)' }}>
-                      ⚠ {s.officeDays}/{RTO_DAYS_REQUIRED} office days — below RTO threshold
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-
-          {/* Today at a glance */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-            <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: 1 }}>
-              Today at a Glance
+        );
+        const col = (title, icon, color, list, empty) => (
+          <div style={{ background: `${color}0d`, border: `1px solid ${color}30`, borderTop: `3px solid ${color}`, borderRadius: 12, padding: 12, minHeight: 120 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <span style={{ fontSize: 12, fontWeight: 700, color }}>{icon} {title}</span>
+              <span style={{ fontSize: 18, fontWeight: 800, color, fontFamily: 'DM Mono' }}>{list.length}</span>
             </div>
-            <select className="select" value={locationFilter} onChange={e => setLocationFilter(e.target.value)} style={{ width: 150 }}>
-              <option value="all">All Locations</option>
-              <option value="office">🏢 Office</option>
-              <option value="wfh">🏠 WFH</option>
-            </select>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {list.length === 0 ? <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '6px 2px' }}>{empty}</div> : list.map(r => chip(r, color))}
+            </div>
           </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 24 }}>
-            {allTodayEntries
-              .filter(({ entry }) => locationFilter === 'all' || normStatus(entry?.status) === locationFilter)
-              .map(({ user: u, entry }) => {
-              const s = entry ? statusCfg(entry.status) : null;
-              return (
-                <div key={u.id} style={{
-                  display: 'inline-flex', alignItems: 'center', gap: 7, padding: '7px 12px',
-                  background: s ? s.bg : 'rgba(255,255,255,0.03)',
-                  border: `1px solid ${s ? s.border : 'var(--border)'}`,
-                  borderRadius: 10, fontSize: 12, fontWeight: 600,
-                  color: s ? s.color : 'var(--text-muted)',
-                }}>
-                  <Avatar user={u} size={22} />
-                  {u.name.split(' ')[0]}
-                  {s ? <span>{s.icon}</span> : <span style={{ color: 'var(--text-muted)' }}>—</span>}
-                  {entry?.checkIn && <span style={{ fontFamily: 'DM Mono', fontSize: 10, opacity: 0.8 }}>{entry.checkIn}</span>}
-                  {entry?.device && <span title={DEVICE_META[entry.device]?.label || entry.device} style={{ fontSize: 13 }}>{DEVICE_META[entry.device]?.icon}</span>}
-                </div>
-              );
-            })}
-          </div>
+        );
 
-          {/* Device breakdown (today) */}
-          {(() => {
-            const todayCounts = { desktop: 0, mobile: 0, tablet: 0, unknown: 0 };
-            allTodayEntries.forEach(({ entry }) => {
-              if (!entry) return;
-              if (entry.device && todayCounts[entry.device] !== undefined) todayCounts[entry.device]++;
-              else if (entry.device) todayCounts.unknown++;
-            });
-            const total = todayCounts.desktop + todayCounts.mobile + todayCounts.tablet + todayCounts.unknown;
-            if (total === 0) return null;
-            return (
+        const cellCfg = {
+          office: ['#10b981', '🏢'], wfh: ['#818cf8', '🏠'], leave: ['#a78bfa', '🏖'], toil: ['#a78bfa', '🔄'],
+          bh: ['#f59e0b', '🔴'], absent: ['#ef4444', '✕'], none: ['#ef4444', '·'], future: ['#475569', ''],
+        };
+
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            {/* Hero */}
+            <div style={{
+              padding: '22px 26px', borderRadius: 18, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 16,
+              background: 'linear-gradient(135deg, rgba(99,102,241,0.22), rgba(16,185,129,0.12) 60%, rgba(0,194,255,0.08))',
+              border: '1px solid rgba(99,102,241,0.3)',
+            }}>
               <div>
-                <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: 1, marginBottom: 12 }}>
-                  Check-In Device Breakdown — Today
+                <div style={{ fontSize: 22, fontWeight: 800, letterSpacing: -0.4 }}>{greet}, Meetul 👋</div>
+                <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 4 }}>
+                  {now.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })} · <span style={{ fontFamily: 'DM Mono' }}>{liveTime}</span>
                 </div>
-                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-                  {Object.entries(todayCounts).map(([type, count]) => {
-                    if (count === 0) return null;
-                    const m   = DEVICE_META[type] || { icon: '❓', label: 'Unknown', color: '#94a3b8', bg: 'rgba(148,163,184,0.1)', border: 'rgba(148,163,184,0.25)' };
-                    const pct = Math.round((count / total) * 100);
+                <div style={{ fontSize: 13, marginTop: 10, color: 'var(--text-secondary)' }}>
+                  {weekend ? 'It’s the weekend — no check-ins expected.' :
+                    <><strong style={{ color: '#6ee7b7' }}>{checkedIn}</strong> of <strong>{expected}</strong> expected engineers are in
+                      {notIn.length > 0 && <> · <strong style={{ color: '#fca5a5' }}>{notIn.length} not in yet</strong></>}
+                      {away.length > 0 && <> · <strong style={{ color: '#c4b5fd' }}>{away.length} away</strong></>}</>}
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 22, alignItems: 'center' }}>
+                <Donut pct={weekend || expected === 0 ? 0 : Math.round(checkedIn / expected * 100)} color="#10b981" size={84} label="In today" />
+                <Donut pct={teamRto} color={rtoCol(teamRto)} size={84} label="RTO this week" />
+              </div>
+            </div>
+
+            {/* KPI tiles */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 12 }}>
+              <Tile label="In the office" value={inOffice.length} sub="checked in today" color="#10b981" icon="🏢" />
+              <Tile label="Working from home" value={inWfh.length} sub="checked in remotely" color="#818cf8" icon="🏠" />
+              <Tile label="Away" value={away.length} sub="leave · TOIL · bank hol" color="#a78bfa" icon="🏖" />
+              <Tile label="Not in yet" value={notIn.length} sub={notIn.length ? 'needs chasing' : 'everyone accounted for'} color={notIn.length ? '#ef4444' : '#22c55e'} icon="⚠" />
+              <Tile label="Late today" value={lateNow.length} sub="after grace period" color={lateNow.length ? '#f59e0b' : '#22c55e'} icon="⏰" />
+              <Tile label="Needs attention" value={attnCount} sub="click to review" color={attnCount ? '#fb923c' : '#22c55e'} icon="🔔" onClick={() => setTab('attention')} />
+            </div>
+
+            {/* Today board */}
+            <Panel title="Today’s board" sub="Who’s where, right now · updates live">
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+                {col('Office', '🏢', '#10b981', inOffice, 'Nobody in the office yet')}
+                {col('WFH', '🏠', '#818cf8', inWfh, 'Nobody working from home')}
+                {col('Away', '🏖', '#a78bfa', away, 'Nobody on leave or TOIL')}
+                {col('Not in', '⚠', '#ef4444', notIn, weekend ? 'Weekend' : 'Everyone is accounted for 🎉')}
+              </div>
+            </Panel>
+
+            {/* Week */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 16 }}>
+              <Panel title="This week" sub={`${fmtDate(curWeekStart)} – ${fmtDate(addDays(curWeekStart, 4))} · office target ${RTO_DAYS_REQUIRED} days each`}>
+                <div style={{ display: 'grid', gridTemplateColumns: `130px repeat(5, 1fr)`, gap: 4, alignItems: 'center' }}>
+                  <div />
+                  {weekDays.map((d, i) => (
+                    <div key={d} style={{ textAlign: 'center', fontSize: 10, fontWeight: 700, color: d === today ? 'var(--accent)' : 'var(--text-muted)' }}>
+                      {DOW[i]}<div style={{ fontFamily: 'DM Mono', fontWeight: 500 }}>{new Date(d + 'T12:00:00').getDate()}</div>
+                    </div>
+                  ))}
+                  {weekStats.map(({ user: u, stats: s }) => (
+                    <React.Fragment key={u.id}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                        <Avatar user={u} size={22} />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 11.5, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{u.name.split(' ')[0]}</div>
+                          <div style={{ fontSize: 9, fontFamily: 'DM Mono', color: s.officeDays >= RTO_DAYS_REQUIRED ? '#22c55e' : 'var(--text-muted)' }}>{s.officeDays}/{RTO_DAYS_REQUIRED} office</div>
+                        </div>
+                      </div>
+                      {weekDays.map(d => {
+                        const st = dayState(u, d);
+                        const [c, ic] = cellCfg[st.k] || cellCfg.future;
+                        const dim = st.k === 'future';
+                        const overdueNone = st.k === 'none' && d < today;
+                        return (
+                          <div key={d} title={`${u.name} · ${d} · ${st.k}${st.e ? ' · in ' + st.e.checkIn : ''}`} style={{
+                            height: 30, borderRadius: 7, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 13,
+                            background: dim ? 'rgba(255,255,255,0.03)' : `${c}26`, color: c,
+                            border: st.late ? '1.5px solid #ef4444' : d === today ? '1.5px solid var(--accent)' : `1px solid ${dim ? 'transparent' : c + '40'}`,
+                            opacity: st.k === 'none' && d === today ? 0.6 : 1,
+                          }}>{overdueNone ? '✕' : ic}</div>
+                        );
+                      })}
+                    </React.Fragment>
+                  ))}
+                </div>
+                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginTop: 12, fontSize: 10, color: 'var(--text-muted)' }}>
+                  <span>🏢 Office</span><span>🏠 WFH</span><span>🏖 Leave</span><span>🔄 TOIL</span><span>🔴 Bank hol</span><span style={{ color: '#ef4444' }}>✕ Missing</span><span style={{ color: '#ef4444' }}>▢ Late</span>
+                </div>
+              </Panel>
+
+              <Panel title="Team presence by day" sub="Office · WFH · Away">
+                <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', height: 170 }}>
+                  {weekDays.map((d, i) => {
+                    const c = dayCounts[i];
+                    const seg = (v, color) => v > 0 && <div title={`${v}`} style={{ height: `${v / maxDay * 100}%`, background: color, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 10, fontWeight: 700, color: '#0b1220' }}>{v}</div>;
                     return (
-                      <div key={type} style={{
-                        padding: '12px 18px', borderRadius: 12, minWidth: 120, textAlign: 'center',
-                        background: m.bg, border: `1px solid ${m.border}`,
-                      }}>
-                        <div style={{ fontSize: 28, marginBottom: 4 }}>{m.icon}</div>
-                        <div style={{ fontSize: 22, fontWeight: 700, color: m.color, fontFamily: 'DM Mono' }}>{count}</div>
-                        <div style={{ fontSize: 11, color: m.color, fontWeight: 600, marginBottom: 2 }}>{m.label}</div>
-                        <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{pct}% of logged</div>
+                      <div key={d} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', height: '100%' }}>
+                        <div style={{ flex: 1, width: '100%', maxWidth: 48, display: 'flex', flexDirection: 'column-reverse', borderRadius: 8, overflow: 'hidden', background: 'rgba(255,255,255,0.04)', outline: d === today ? '1.5px solid var(--accent)' : 'none' }}>
+                          {seg(c.office, '#10b981')}{seg(c.wfh, '#818cf8')}{seg(c.away, '#a78bfa')}
+                        </div>
+                        <div style={{ fontSize: 10, marginTop: 6, color: d === today ? 'var(--accent)' : 'var(--text-muted)', fontWeight: 700 }}>{DOW[i]}</div>
                       </div>
                     );
                   })}
                 </div>
-              </div>
-            );
-          })()}
-        </div>
-      )}
+                <div style={{ display: 'flex', gap: 14, marginTop: 10, fontSize: 10, color: 'var(--text-muted)' }}>
+                  <span><span style={{ color: '#10b981' }}>■</span> Office</span><span><span style={{ color: '#818cf8' }}>■</span> WFH</span><span><span style={{ color: '#a78bfa' }}>■</span> Away</span>
+                </div>
+              </Panel>
+            </div>
+
+            {/* Trend + punctuality */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 16 }}>
+              <Panel title="8-week trend" sub="Team RTO compliance and punctuality"
+                right={<div style={{ display: 'flex', gap: 10, fontSize: 10, color: 'var(--text-muted)' }}><span><span style={{ color: '#38bdf8' }}>●</span> RTO</span><span><span style={{ color: '#22c55e' }}>●</span> On time</span></div>}>
+                <LineChart labels={trend.map(t => t.label)} series={[
+                  { name: 'RTO', color: '#38bdf8', values: trend.map(t => t.rto) },
+                  { name: 'On time', color: '#22c55e', values: trend.map(t => t.punct) },
+                ]} />
+              </Panel>
+
+              <Panel title="Punctuality — last 30 days" sub="Lowest on-time rate first"
+                right={<button className="btn btn-secondary btn-sm" onClick={() => setTab('alerts')}>Alerts →</button>}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 11, maxHeight: 230, overflowY: 'auto', paddingRight: 4 }}>
+                  {punct.map(p => (
+                    <div key={p.u.id} style={{ cursor: 'pointer' }} onClick={() => { setTab(`eng-${p.u.id}`); setEngTab('late'); }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4, fontSize: 12 }}>
+                        <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}><Avatar user={p.u} size={20} />{p.u.name}</span>
+                        <span style={{ fontFamily: 'DM Mono', fontSize: 11, color: rtoCol(p.pct), fontWeight: 700 }}>{p.pct}% · {p.late} late{p.streak >= STREAK_THRESHOLD ? ' 🔥' : ''}</span>
+                      </div>
+                      <HBar pct={p.pct} color={rtoCol(p.pct)} />
+                    </div>
+                  ))}
+                </div>
+              </Panel>
+            </div>
+
+            {/* Devices */}
+            {devTotal > 0 && (
+              <Panel title="Check-in devices today">
+                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                  {Object.entries(dev).filter(([, c]) => c > 0).map(([t, c]) => {
+                    const m = DEVICE_META[t];
+                    return (
+                      <div key={t} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 16px', borderRadius: 12, background: m.bg, border: `1px solid ${m.border}` }}>
+                        <span style={{ fontSize: 24 }}>{m.icon}</span>
+                        <div><div style={{ fontSize: 20, fontWeight: 800, color: m.color, fontFamily: 'DM Mono', lineHeight: 1 }}>{c}</div>
+                          <div style={{ fontSize: 10, color: m.color }}>{m.label} · {Math.round(c / devTotal * 100)}%</div></div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </Panel>
+            )}
+          </div>
+        );
+      })()}
 
       {/* ══ ANALYTICS ══ */}
       {tab === 'analytics' && (() => {
         const scopedUsers = anaUser === 'all' ? (users || []) : (users || []).filter(u => u.id === anaUser);
+        const inRange = e => e.date && e.date >= anaFrom && e.date <= anaTo;
+        const rtoCol = v => v >= 80 ? '#22c55e' : v < 60 ? '#ef4444' : '#f59e0b';
+
+        const weekdayLate = [0, 0, 0, 0, 0];
+        const histLabels = ['<07:30', '07:30', '08:00', '08:30', '09:00', '09:30', '10:00', '10:30', '11:00+'];
+        const hist = Array(histLabels.length).fill(0);
+        let ciSum = 0, ciN = 0, offT = 0, wfhT = 0, absT = 0, leaveT = 0, onT = 0, lateT = 0;
+
         const anaRows = scopedUsers.map(u => {
           const s = getUserStats(u.id, anaFrom, anaTo);
+          s.lateArrivals.forEach(l => { const dw = (new Date(l.date + 'T12:00:00').getDay() + 6) % 7; if (dw < 5) weekdayLate[dw]++; });
+          userEntries(u.id).filter(e => inRange(e) && e.checkIn).forEach(e => {
+            const m = parseTime(e.checkIn); if (m == null) return;
+            ciSum += m; ciN++;
+            hist[Math.min(Math.max(Math.floor((m - 420) / 30) + 1, 0), hist.length - 1)]++;
+          });
+          offT += s.officeDays; wfhT += s.wfhDays; absT += s.absentDays; leaveT += s.holidayCount; onT += s.onTimeDays; lateT += s.lateArrivals.length;
+          const tot = s.onTimeDays + s.lateArrivals.length;
           return {
-            id: u.id, name: u.name, officeDays: s.officeDays, wfhDays: s.wfhDays,
-            absentDays: s.absentDays, rtoCompliance: s.rtoCompliance,
-            lateCount: s.lateArrivals.length, maxLateStreak: s.maxLateStreak,
+            id: u.id, name: u.name, user: u, officeDays: s.officeDays, wfhDays: s.wfhDays, absentDays: s.absentDays, leaveDays: s.holidayCount,
+            rtoCompliance: s.rtoCompliance, lateCount: s.lateArrivals.length, maxLateStreak: s.maxLateStreak,
+            onTimePct: tot ? Math.round(s.onTimeDays / tot * 100) : 100, workdays: s.totalWorkdays,
           };
         });
-        const teamAvgRto = anaRows.length ? Math.round(anaRows.reduce((a, r) => a + r.rtoCompliance, 0) / anaRows.length) : 0;
-        const totalLate  = anaRows.reduce((a, r) => a + r.lateCount, 0);
-        const belowRto   = anaRows.filter(r => r.rtoCompliance < 60).length;
+
+        // weekly trend across the selected range
+        const wkStarts = [];
+        for (let w = getWeekStart(anaFrom); w <= anaTo && wkStarts.length < 53; w = addDays(w, 7)) wkStarts.push(w);
+        const trend = wkStarts.map(ws => {
+          const from = ws < anaFrom ? anaFrom : ws;
+          const toD = addDays(ws, 4) > anaTo ? anaTo : addDays(ws, 4);
+          const st = scopedUsers.map(u => getUserStats(u.id, from, toD)).filter(s => s.totalWorkdays > 0);
+          const on = st.reduce((a, s) => a + s.onTimeDays, 0), lt = st.reduce((a, s) => a + s.lateArrivals.length, 0);
+          return {
+            label: new Date(ws + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }),
+            rto: st.length ? Math.round(st.reduce((a, s) => a + s.rtoCompliance, 0) / st.length) : null,
+            punct: on + lt ? Math.round(on / (on + lt) * 100) : null,
+          };
+        });
+
+        const n = anaRows.length;
+        const teamRto = n ? Math.round(anaRows.reduce((a, r) => a + r.rtoCompliance, 0) / n) : 0;
+        const punctPct = onT + lateT ? Math.round(onT / (onT + lateT) * 100) : 100;
+        const belowRto = anaRows.filter(r => r.rtoCompliance < 60).length;
+        const avgCi = ciN ? `${String(Math.floor(ciSum / ciN / 60)).padStart(2, '0')}:${String(Math.round(ciSum / ciN) % 60).padStart(2, '0')}` : '—';
+        const locTotal = Math.max(offT + wfhT + absT + leaveT, 1);
+        const maxWd = Math.max(1, ...weekdayLate), maxHist = Math.max(1, ...hist);
+        const DOWL = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+
+        const sk = anaSort.key, sd = anaSort.dir === 'asc' ? 1 : -1;
+        const sorted = [...anaRows].sort((a, b) => (typeof a[sk] === 'string' ? a[sk].localeCompare(b[sk]) : a[sk] - b[sk]) * sd);
+        const th = (key, label, align = 'center') => (
+          <th key={key} onClick={() => setAnaSort(p => ({ key, dir: p.key === key && p.dir === 'asc' ? 'desc' : 'asc' }))}
+            style={{ padding: '10px 12px', textAlign: align, cursor: 'pointer', userSelect: 'none', fontSize: 10.5, fontWeight: 700, color: sk === key ? 'var(--accent)' : 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: 0.6, whiteSpace: 'nowrap' }}>
+            {label}{sk === key ? (sd === 1 ? ' ▲' : ' ▼') : ''}
+          </th>
+        );
+        const presets = [
+          ['7d', () => { setAnaFrom(addDays(today, -6)); setAnaTo(today); }],
+          ['30d', () => { setAnaFrom(addDays(today, -29)); setAnaTo(today); }],
+          ['90d', () => { setAnaFrom(addDays(today, -89)); setAnaTo(today); }],
+          ['YTD', () => { setAnaFrom(`${today.slice(0, 4)}-01-01`); setAnaTo(today); }],
+          ['12m', () => { setAnaFrom(addDays(today, -364)); setAnaTo(today); }],
+        ];
 
         return (
-          <div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            {/* Controls */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: 12, padding: '14px 16px', borderRadius: 14, background: 'var(--bg-card)', border: '1px solid var(--border)' }}>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
                 <FormGroup label="Engineer">
                   <select className="select" value={anaUser} onChange={e => setAnaUser(e.target.value)} style={{ width: 170 }}>
                     <option value="all">All Engineers</option>
                     {(users || []).map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
                   </select>
                 </FormGroup>
-                <FormGroup label="From">
-                  <input className="input" type="date" value={anaFrom} onChange={e => setAnaFrom(e.target.value)} />
-                </FormGroup>
-                <FormGroup label="To">
-                  <input className="input" type="date" value={anaTo} onChange={e => setAnaTo(e.target.value)} />
-                </FormGroup>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  {[
-                    ['30d', () => { setAnaFrom(addDays(today, -29)); setAnaTo(today); }],
-                    ['90d', () => { setAnaFrom(addDays(today, -89)); setAnaTo(today); }],
-                    ['YTD', () => { setAnaFrom(`${today.slice(0,4)}-01-01`); setAnaTo(today); }],
-                  ].map(([l, fn]) => <button key={l} className="btn btn-secondary btn-sm" onClick={fn}>{l}</button>)}
-                </div>
+                <FormGroup label="From"><input className="input" type="date" value={anaFrom} onChange={e => setAnaFrom(e.target.value)} /></FormGroup>
+                <FormGroup label="To"><input className="input" type="date" value={anaTo} onChange={e => setAnaTo(e.target.value)} /></FormGroup>
+                <div style={{ display: 'flex', gap: 5, marginBottom: 14 }}>{presets.map(([l, fn]) => <button key={l} className="btn btn-secondary btn-sm" onClick={fn}>{l}</button>)}</div>
               </div>
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 6, marginBottom: 14 }}>
                 <button className="btn btn-secondary btn-sm" onClick={() => exportAnalyticsMarkdown(anaRows, anaFrom, anaTo)}>📝 .md</button>
-                <button className="btn btn-secondary btn-sm" disabled={anaExporting}
-                  onClick={async () => { setAnaExporting(true); await exportAnalyticsWord(anaRows, anaFrom, anaTo); setAnaExporting(false); }}>
-                  📄 Word
-                </button>
-                <button className="btn btn-primary btn-sm" disabled={anaExporting}
-                  onClick={async () => { setAnaExporting(true); await exportAnalyticsExcel(anaRows, anaFrom, anaTo); setAnaExporting(false); }}>
-                  {anaExporting ? '⏳…' : '📊 Excel'}
-                </button>
+                <button className="btn btn-secondary btn-sm" disabled={anaExporting} onClick={async () => { setAnaExporting(true); await exportAnalyticsWord(anaRows, anaFrom, anaTo); setAnaExporting(false); }}>📄 Word</button>
+                <button className="btn btn-primary btn-sm" disabled={anaExporting} onClick={async () => { setAnaExporting(true); await exportAnalyticsExcel(anaRows, anaFrom, anaTo); setAnaExporting(false); }}>{anaExporting ? '⏳…' : '📊 Excel'}</button>
               </div>
             </div>
 
-            <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 20 }}>
-              {[
-                ['Team Avg RTO', `${teamAvgRto}%`, teamAvgRto >= 80 ? '#22c55e' : teamAvgRto < 60 ? '#ef4444' : '#f59e0b'],
-                ['Total Late Arrivals', totalLate, totalLate > 0 ? '#ef4444' : '#22c55e'],
-                ['Below 60% RTO', belowRto, belowRto > 0 ? '#ef4444' : '#22c55e'],
-                ['Engineers Shown', anaRows.length, '#38bdf8'],
-              ].map(([label, val, color]) => (
-                <div key={label} style={{ flex: '1 1 160px', padding: '14px 16px', borderRadius: 12, background: 'var(--bg-card)', border: '1px solid var(--border)' }}>
-                  <div style={{ fontSize: 24, fontWeight: 700, color, fontFamily: 'DM Mono' }}>{val}</div>
-                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>{label}</div>
-                </div>
-              ))}
+            {/* KPIs */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 12 }}>
+              <Tile label="Team RTO" value={`${teamRto}%`} sub={`target ${RTO_DAYS_REQUIRED} office days/wk`} color={rtoCol(teamRto)} icon="🎯" />
+              <Tile label="On-time rate" value={`${punctPct}%`} sub={`${lateT} late arrival${lateT !== 1 ? 's' : ''}`} color={rtoCol(punctPct)} icon="⏰" />
+              <Tile label="Avg check-in" value={avgCi} sub={`${ciN} check-ins`} color="#38bdf8" icon="🕘" />
+              <Tile label="Office / WFH" value={`${offT}/${wfhT}`} sub="days in range" color="#818cf8" icon="🏢" />
+              <Tile label="Below 60% RTO" value={belowRto} sub={`of ${n} engineer${n !== 1 ? 's' : ''}`} color={belowRto ? '#ef4444' : '#22c55e'} icon="📉" />
             </div>
 
-            <div className="card table-clickable" style={{ overflowX: 'auto' }}>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Engineer</th><th>Office Days</th><th>WFH Days</th><th>Absent</th>
-                    <th>RTO Compliance</th><th>Late Arrivals</th><th>Longest Late Streak</th><th></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {anaRows.map(r => (
-                    <tr key={r.id}
-                      title={`View ${r.name}'s full attendance log`}
-                      onClick={() => { setFilterUser(r.id); setLocationFilter('all'); setTab('log'); }}>
-                      <td style={{ fontWeight: 600 }}>{r.name}</td>
-                      <td>{r.officeDays}</td>
-                      <td>{r.wfhDays}</td>
-                      <td style={{ color: r.absentDays > 0 ? '#ef4444' : undefined }}>{r.absentDays}</td>
-                      <td>
-                        <span style={{
-                          fontWeight: 700, padding: '2px 8px', borderRadius: 6, fontSize: 12,
-                          color: r.rtoCompliance >= 80 ? '#22c55e' : r.rtoCompliance < 60 ? '#ef4444' : '#f59e0b',
-                          background: r.rtoCompliance >= 80 ? 'rgba(34,197,94,0.1)' : r.rtoCompliance < 60 ? 'rgba(239,68,68,0.1)' : 'rgba(245,158,11,0.1)',
-                        }}>{r.rtoCompliance}%</span>
-                      </td>
-                      <td style={{ color: r.lateCount > 3 ? '#ef4444' : undefined }}>{r.lateCount}</td>
-                      <td style={{ color: r.maxLateStreak >= 3 ? '#ef4444' : undefined }}>{r.maxLateStreak}</td>
-                      <td style={{ color: 'var(--text-muted)', fontSize: 12 }}>View log →</td>
-                    </tr>
+            {/* Trend + split */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 16 }}>
+              <Panel title="Weekly trend" sub="RTO compliance and on-time rate"
+                right={<div style={{ display: 'flex', gap: 10, fontSize: 10, color: 'var(--text-muted)' }}><span><span style={{ color: '#38bdf8' }}>●</span> RTO</span><span><span style={{ color: '#22c55e' }}>●</span> On time</span></div>}>
+                <LineChart labels={trend.map(t => t.label)} series={[
+                  { name: 'RTO', color: '#38bdf8', values: trend.map(t => t.rto) },
+                  { name: 'On time', color: '#22c55e', values: trend.map(t => t.punct) },
+                ]} />
+              </Panel>
+              <Panel title="Where the days went" sub="Working days in range">
+                <div style={{ display: 'flex', height: 22, borderRadius: 8, overflow: 'hidden', background: 'rgba(255,255,255,0.05)', marginBottom: 14 }}>
+                  {[[offT, '#10b981'], [wfhT, '#818cf8'], [leaveT, '#a78bfa'], [absT, '#ef4444']].map(([v, c], i) => v > 0 && <div key={i} title={`${v}`} style={{ width: `${v / locTotal * 100}%`, background: c }} />)}
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  {[['🏢 Office', offT, '#10b981'], ['🏠 WFH', wfhT, '#818cf8'], ['🏖 Leave / TOIL', leaveT, '#a78bfa'], ['❌ Absent', absT, '#ef4444']].map(([l, v, c]) => (
+                    <div key={l} style={{ padding: '10px 12px', borderRadius: 10, background: `${c}14`, border: `1px solid ${c}33` }}>
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{l}</div>
+                      <div style={{ fontSize: 20, fontWeight: 800, color: c, fontFamily: 'DM Mono' }}>{v}<span style={{ fontSize: 11, fontWeight: 500, marginLeft: 6 }}>{Math.round(v / locTotal * 100)}%</span></div>
+                    </div>
                   ))}
-                  {anaRows.length === 0 && (
-                    <tr><td colSpan={8} style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}>No engineers match this filter.</td></tr>
-                  )}
-                </tbody>
-              </table>
+                </div>
+              </Panel>
             </div>
+
+            {/* Lateness patterns */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 16 }}>
+              <Panel title="Late arrivals by weekday" sub="Which days people struggle">
+                <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', height: 130 }}>
+                  {weekdayLate.map((v, i) => (
+                    <div key={i} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-end', height: '100%' }}>
+                      <div style={{ fontSize: 11, fontFamily: 'DM Mono', fontWeight: 700, color: v ? '#f59e0b' : 'var(--text-muted)', marginBottom: 3 }}>{v}</div>
+                      <div style={{ width: '100%', maxWidth: 42, height: `${Math.max(v / maxWd * 80, v ? 4 : 1)}%`, background: v === Math.max(...weekdayLate) && v > 0 ? '#ef4444' : '#f59e0b', opacity: v ? 0.9 : 0.2, borderRadius: '5px 5px 0 0' }} />
+                      <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 5 }}>{DOWL[i]}</div>
+                    </div>
+                  ))}
+                </div>
+              </Panel>
+              <Panel title="Check-in time distribution" sub="Half-hour buckets · 09:00 is start time">
+                <div style={{ display: 'flex', gap: 5, alignItems: 'flex-end', height: 130 }}>
+                  {hist.map((v, i) => (
+                    <div key={i} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-end', height: '100%' }}>
+                      <div style={{ fontSize: 10, fontFamily: 'DM Mono', color: v ? 'var(--text-secondary)' : 'var(--text-muted)', marginBottom: 3 }}>{v || ''}</div>
+                      <div style={{ width: '100%', height: `${Math.max(v / maxHist * 80, v ? 4 : 1)}%`, background: i <= 4 ? '#22c55e' : '#ef4444', opacity: v ? 0.85 : 0.2, borderRadius: '4px 4px 0 0' }} />
+                      <div style={{ fontSize: 8.5, color: 'var(--text-muted)', marginTop: 5, whiteSpace: 'nowrap' }}>{histLabels[i]}</div>
+                    </div>
+                  ))}
+                </div>
+              </Panel>
+            </div>
+
+            {/* RTO by engineer */}
+            <Panel title="RTO compliance by engineer" sub="Markers at 60% and 80%">
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '12px 28px' }}>
+                {[...anaRows].sort((a, b) => b.rtoCompliance - a.rtoCompliance).map(r => (
+                  <div key={r.id}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4, fontSize: 12 }}>
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}><Avatar user={r.user} size={20} />{r.name}</span>
+                      <span style={{ fontFamily: 'DM Mono', fontWeight: 700, color: rtoCol(r.rtoCompliance) }}>{r.rtoCompliance}%</span>
+                    </div>
+                    <HBar pct={r.rtoCompliance} color={rtoCol(r.rtoCompliance)} markers={[60, 80]} />
+                  </div>
+                ))}
+              </div>
+            </Panel>
+
+            {/* Table */}
+            <Panel title="Engineer breakdown" sub="Click a column to sort · click a row for the full log" style={{ padding: 0 }}>
+              <div className="table-clickable" style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
+                  <thead>
+                    <tr style={{ background: 'rgba(255,255,255,0.03)', borderTop: '1px solid var(--border)', borderBottom: '2px solid var(--border)' }}>
+                      {th('name', 'Engineer', 'left')}{th('officeDays', 'Office')}{th('wfhDays', 'WFH')}{th('leaveDays', 'Leave')}{th('absentDays', 'Absent')}
+                      {th('rtoCompliance', 'RTO')}{th('onTimePct', 'On time')}{th('lateCount', 'Late')}{th('maxLateStreak', 'Streak')}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sorted.map(r => (
+                      <tr key={r.id} title={`View ${r.name}'s attendance log`} style={{ borderBottom: '1px solid var(--border)', cursor: 'pointer' }}
+                        onClick={() => { setFilterUser(r.id); setLocationFilter('all'); setTab('log'); }}>
+                        <td style={{ padding: '10px 12px' }}><div style={{ display: 'flex', alignItems: 'center', gap: 8 }}><Avatar user={r.user} size={24} /><span style={{ fontWeight: 600 }}>{r.name}</span></div></td>
+                        <td style={{ padding: '10px 12px', textAlign: 'center', fontFamily: 'DM Mono' }}>{r.officeDays}</td>
+                        <td style={{ padding: '10px 12px', textAlign: 'center', fontFamily: 'DM Mono' }}>{r.wfhDays}</td>
+                        <td style={{ padding: '10px 12px', textAlign: 'center', fontFamily: 'DM Mono', color: 'var(--text-muted)' }}>{r.leaveDays}</td>
+                        <td style={{ padding: '10px 12px', textAlign: 'center', fontFamily: 'DM Mono', color: r.absentDays ? '#ef4444' : undefined }}>{r.absentDays}</td>
+                        <td style={{ padding: '10px 12px', textAlign: 'center' }}>
+                          <span style={{ fontWeight: 700, padding: '2px 9px', borderRadius: 6, fontSize: 12, color: rtoCol(r.rtoCompliance), background: `${rtoCol(r.rtoCompliance)}1a` }}>{r.rtoCompliance}%</span>
+                        </td>
+                        <td style={{ padding: '10px 12px', textAlign: 'center', fontFamily: 'DM Mono', color: rtoCol(r.onTimePct) }}>{r.onTimePct}%</td>
+                        <td style={{ padding: '10px 12px', textAlign: 'center', fontFamily: 'DM Mono', color: r.lateCount > 3 ? '#ef4444' : undefined }}>{r.lateCount}</td>
+                        <td style={{ padding: '10px 12px', textAlign: 'center', fontFamily: 'DM Mono', color: r.maxLateStreak >= 3 ? '#ef4444' : undefined }}>{r.maxLateStreak}</td>
+                      </tr>
+                    ))}
+                    {sorted.length === 0 && <tr><td colSpan={9} style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}>No engineers match this filter.</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+            </Panel>
           </div>
         );
       })()}
@@ -3353,86 +3613,91 @@ export default function TimeKeeping({
       )}
 
       {/* ══ ALERTS ══ */}
-      {tab === 'alerts' && (
-        <div>
-          <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: 1, marginBottom: 12 }}>
-            Late Arrival Patterns — Last 30 Days
-          </div>
-          <div style={{ display: 'flex', gap: 6, marginBottom: 16, flexWrap: 'wrap' }}>
-            {[['all', 'All'], ['pattern', '⚠ Pattern Only'], ['late', 'Has Late Arrivals']].map(([v, l]) => (
-              <button key={v} className={`btn btn-sm ${alertFilter === v ? 'btn-primary' : 'btn-secondary'}`}
-                onClick={() => setAlertFilter(v)}>{l}</button>
-            ))}
-          </div>
-          {patternAlerts.length === 0 && (
-            <div className="card" style={{ textAlign: 'center', padding: 48 }}>
-              <div style={{ fontSize: 36, marginBottom: 10 }}>✅</div>
-              <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>No late patterns detected</div>
-              <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>All engineers are arriving on time this month</div>
-            </div>
-          )}
-          {patternAlerts
-            .filter(a => alertFilter === 'all' ? true : alertFilter === 'pattern' ? a.hasPattern : a.lateCount > 0)
-            .map(a => (
-              <div key={a.user.id} className="card mb-12"
-                style={{ borderLeft: `3px solid ${a.hasPattern ? '#ef4444' : '#f59e0b'}` }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
-                  <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-                    <Avatar user={a.user} size={36} />
-                    <div>
-                      <div style={{ fontSize: 14, fontWeight: 700 }}>{a.user.name}</div>
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{a.user.id}</div>
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: 20, flexWrap: 'wrap' }}>
-                    {[
-                      ['Late Arrivals', a.lateCount, a.lateCount >= 5 ? '#ef4444' : '#f59e0b'],
-                      ['Max Streak',   a.maxStreak,  a.maxStreak >= STREAK_THRESHOLD ? '#ef4444' : '#f59e0b'],
-                      ['RTO',          `${a.rtoCompliance}%`, a.rtoCompliance >= 60 ? '#22c55e' : '#ef4444'],
-                    ].map(([lbl, val, col]) => (
-                      <div key={lbl} style={{ textAlign: 'center' }}>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{lbl}</div>
-                        <div style={{ fontSize: 22, fontWeight: 700, color: col, fontFamily: 'DM Mono' }}>{val}</div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-                {a.hasPattern && (
-                  <div style={{ marginTop: 12, padding: '8px 12px', background: 'rgba(239,68,68,0.08)',
-                    border: '1px solid rgba(239,68,68,0.2)', borderRadius: 8, fontSize: 12, color: '#fca5a5' }}>
-                    ⚠️ {a.maxStreak >= STREAK_THRESHOLD
-                      ? `${a.maxStreak} consecutive late arrivals — pattern flag`
-                      : `${a.lateCount} late arrivals this month — above threshold`}
-                  </div>
-                )}
-                {a.lateArrivals.length > 0 && (
-                  <div style={{ marginTop: 10 }}>
-                    <div style={{ fontSize: 10, color: 'var(--text-muted)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 6 }}>
-                      Late dates
-                    </div>
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      {a.lateArrivals.map(l => (
-                        <span key={l.date} style={{ fontSize: 11, fontFamily: 'DM Mono', background: 'rgba(239,68,68,0.1)',
-                          border: '1px solid rgba(239,68,68,0.2)', borderRadius: 6, padding: '3px 8px', color: '#fca5a5' }}>
-                          {fmtDate(l.date)} {l.checkIn || ''}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
+      {tab === 'alerts' && (() => {
+        const list = patternAlerts
+          .filter(a => alertFilter === 'all' ? true : alertFilter === 'pattern' ? a.hasPattern : a.lateCount > 0)
+          .sort((a, b) => (b.hasPattern - a.hasPattern) || (b.lateCount - a.lateCount));
+        return (
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
+              <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: 1 }}>
+                Late Arrival Patterns — Last 30 Days · {list.length} engineer{list.length !== 1 ? 's' : ''}
               </div>
-            ))}
-        </div>
-      )}
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {[['all', 'All'], ['pattern', '⚠ Pattern Only'], ['late', 'Has Late Arrivals']].map(([v, l]) => (
+                  <button key={v} className={`btn btn-sm ${alertFilter === v ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setAlertFilter(v)}>{l}</button>
+                ))}
+              </div>
+            </div>
+            {list.length === 0 ? (
+              <div className="card" style={{ textAlign: 'center', padding: 48 }}>
+                <div style={{ fontSize: 36, marginBottom: 10 }}>✅</div>
+                <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>{patternAlerts.length === 0 ? 'No late patterns detected' : 'Nothing matches this filter'}</div>
+                <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>All engineers are arriving on time</div>
+              </div>
+            ) : (
+              <div className="card" style={{ padding: 0, overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
+                  <thead>
+                    <tr style={{ background: 'rgba(255,255,255,0.03)', borderBottom: '2px solid var(--border)' }}>
+                      {['Engineer', 'Flag', 'Late', 'Max streak', 'RTO', 'Late dates', ''].map((h, i) => (
+                        <th key={i} style={{ padding: '10px 12px', textAlign: i >= 2 && i <= 4 ? 'center' : i === 6 ? 'right' : 'left', fontSize: 10.5, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: 0.6 }}>{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {list.map(a => (
+                      <tr key={a.user.id} style={{ borderBottom: '1px solid var(--border)', borderLeft: `3px solid ${a.hasPattern ? '#ef4444' : '#f59e0b'}` }}>
+                        <td style={{ padding: '10px 12px', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <Avatar user={a.user} size={28} />
+                            <div><div style={{ fontWeight: 700 }}>{a.user.name}</div><div style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'DM Mono' }}>{a.user.id}</div></div>
+                          </div>
+                        </td>
+                        <td style={{ padding: '10px 12px' }}>
+                          {a.hasPattern
+                            ? <span title={a.maxStreak >= STREAK_THRESHOLD ? `${a.maxStreak} consecutive late arrivals` : `${a.lateCount} late arrivals in 30 days`} style={{ fontSize: 10.5, fontWeight: 700, padding: '2px 9px', borderRadius: 20, background: 'rgba(239,68,68,0.15)', color: '#fca5a5', border: '1px solid rgba(239,68,68,0.35)', whiteSpace: 'nowrap' }}>🚨 Pattern</span>
+                            : <span style={{ fontSize: 10.5, fontWeight: 700, padding: '2px 9px', borderRadius: 20, background: 'rgba(245,158,11,0.12)', color: '#fcd34d', border: '1px solid rgba(245,158,11,0.3)' }}>Watch</span>}
+                        </td>
+                        <td style={{ padding: '10px 12px', textAlign: 'center', fontFamily: 'DM Mono', fontWeight: 800, fontSize: 15, color: a.lateCount >= 5 ? '#ef4444' : '#f59e0b' }}>{a.lateCount}</td>
+                        <td style={{ padding: '10px 12px', textAlign: 'center', fontFamily: 'DM Mono', fontWeight: 800, fontSize: 15, color: a.maxStreak >= STREAK_THRESHOLD ? '#ef4444' : '#f59e0b' }}>{a.maxStreak}</td>
+                        <td style={{ padding: '10px 12px', textAlign: 'center', fontFamily: 'DM Mono', fontWeight: 700, color: a.rtoCompliance >= 60 ? '#22c55e' : '#ef4444' }}>{a.rtoCompliance}%</td>
+                        <td style={{ padding: '10px 12px', maxWidth: 360 }}>
+                          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                            {a.lateArrivals.map(l => (
+                              <span key={l.date} style={{ fontSize: 10.5, fontFamily: 'DM Mono', background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.2)', borderRadius: 6, padding: '1px 6px', color: '#fca5a5', whiteSpace: 'nowrap' }}>
+                                {fmtDate(l.date)} {l.checkIn || ''}
+                              </span>
+                            ))}
+                          </div>
+                        </td>
+                        <td style={{ padding: '10px 12px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <button className="btn btn-secondary btn-sm" onClick={() => { setTab(`eng-${a.user.id}`); setEngTab('late'); }}>View →</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* ══ LOG ══ */}
       {tab === 'log' && (
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
             <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: 1 }}>
-              Full Attendance Log ({allEntriesLog.filter(e => (filterUser === 'all' || e.user.id === filterUser) && (locationFilter === 'all' || normStatus(e.status) === locationFilter)).length} entries)
+              Full Attendance Log ({logRows.filter(e => (filterUser === 'all' || e.user.id === filterUser) && (locationFilter === 'all' || normStatus(e.status) === locationFilter)).length} entries)
             </div>
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <div style={{ display: 'flex', border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden' }}>
+                {[['1', '1 month'], ['3', '3 months'], ['6', '6 months'], ['9', '9 months'], ['12', '12 months'], ['all', 'All']].map(([v, l]) => (
+                  <button key={v} onClick={() => setLogPeriod(v)} style={{ padding: '6px 11px', border: 'none', cursor: 'pointer', fontSize: 12, fontWeight: 700, whiteSpace: 'nowrap',
+                    background: logPeriod === v ? 'rgba(99,102,241,0.28)' : 'transparent', color: logPeriod === v ? '#a5b4fc' : 'var(--text-secondary)' }}>{l}</button>
+                ))}
+              </div>
               <select className="select" value={filterUser} onChange={e => setFilterUser(e.target.value)} style={{ width: 160 }}>
                 <option value="all">All Engineers</option>
                 {(users || []).map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
@@ -3455,7 +3720,7 @@ export default function TimeKeeping({
                 </tr>
               </thead>
               <tbody>
-                {allEntriesLog
+                {logRows
                   .filter(e => (filterUser === 'all' || e.user.id === filterUser) && (locationFilter === 'all' || normStatus(e.status) === locationFilter))
                   .map(e => {
                     const ls = e.checkIn ? computeLateStatus(e.checkIn, { userId: e.user.id, date: e.date, rota }) : null;
