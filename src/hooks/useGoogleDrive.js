@@ -528,6 +528,34 @@ async function googleLoadAll(token, defaults) {
 // Keys that never leave Google Drive (user logins / accounts).
 const GOOGLE_ONLY_KEYS = new Set(['users']);
 
+// modifiedTime values produced by OUR OWN saves, so live-update polling can
+// tell "someone else saved" from "that was me" and not re-apply our own data.
+const ownWrites = {};   // key -> Set(modifiedTime)
+function noteOwnWrite(key) {
+  const set = (ownWrites[key] = ownWrites[key] || new Set());
+  if (fileMeta[key]?.modifiedTime) set.add(fileMeta[key].modifiedTime);
+  if (tdxMeta[key]?.modifiedTime)  set.add(tdxMeta[key].modifiedTime);
+  if (set.size > 20) set.delete(set.values().next().value);
+}
+
+// List Google folder modified-times WITHOUT touching fileMeta (that map is the
+// "version I last read" baseline used for conflict detection — polling must
+// never advance it, or other people's changes would stop being detected).
+async function googleListMeta(token) {
+  if (!folderId) folderId = await getOrCreateFolder(token);
+  const out = {}; let pageToken = null; const byName = {};
+  do {
+    const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(`'${folderId}' in parents and trashed=false`)}`
+      + `&fields=nextPageToken,files(id,name,modifiedTime)&pageSize=100` + (pageToken ? `&pageToken=${pageToken}` : '');
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    const data = await res.json();
+    (data.files || []).forEach(f => { byName[f.name] = f; });
+    pageToken = data.nextPageToken || null;
+  } while (pageToken);
+  Object.entries(FILES).forEach(([key, name]) => { if (byName[name]) out[key] = byName[name].modifiedTime; });
+  return out;
+}
+
 // ── 3DEXPERIENCE connection settings ────────────────────────────────────────
 // !! The `endpoints` below are PLACEHOLDERS. I could not verify the 3DDrive
 // !! REST addresses for your tenant. Run `testThreeDXConnection()` (see the
@@ -648,7 +676,7 @@ async function googleTracked(fn) {
 // ═══ Public API (same names/signatures App.js already uses) ═════════════════
 
 export async function driveWrite(token, key, data, opts = {}) {
-  if (!usesTdx(key)) return googleTracked(() => googleWrite(token, key, data, opts));
+  if (!usesTdx(key)) { const r = await googleTracked(() => googleWrite(token, key, data, opts)); noteOwnWrite(key); return r; }
   // Both at once. Google is the safety net, so its failure still throws (as
   // today). A 3DX failure is retried, recorded in getSyncStatus(), and does
   // NOT block the save or lose data — the Google copy is already safe.
@@ -656,6 +684,7 @@ export async function driveWrite(token, key, data, opts = {}) {
   const tdx = tdxWrite(key, body, 'application/json').catch(() => null);
   const g   = googleTracked(() => googleWrite(token, key, data, opts));
   const [, gRes] = await Promise.all([tdx, g]);
+  noteOwnWrite(key);
   return gRes;
 }
 
@@ -678,6 +707,7 @@ export async function driveWriteBinary(token, key, arrayBuffer, opts = {}) {
   const tdx = tdxWrite(key, arrayBuffer, mime).catch(() => null);
   const g   = googleTracked(() => googleWriteBinary(token, key, arrayBuffer, opts));
   const [, gRes] = await Promise.all([tdx, g]);
+  noteOwnWrite(key);
   return gRes;
 }
 
@@ -758,17 +788,19 @@ export function subscribeToChanges(token, { keys, onChange, intervalMs = 15000 }
     busy = true;
     try {
       const useT = tdxEnabled();
-      if (useT) await tdxList(); else { if (!folderId) folderId = await getOrCreateFolder(token); await bulkLoadFileIds(token, folderId); }
+      let times;
+      if (useT) { await tdxList(); times = {}; Object.keys(tdxMeta).forEach(k => { times[k] = tdxMeta[k].modifiedTime; }); }
+      else times = await googleListMeta(token);
       for (const key of watch) {
-        const mt = (useT && !GOOGLE_ONLY_KEYS.has(key) ? tdxMeta[key] : fileMeta[key])?.modifiedTime;
+        const mt = (useT && !GOOGLE_ONLY_KEYS.has(key)) ? times[key] : (useT ? undefined : times[key]);
         if (!mt) continue;
         if (seen[key] === undefined) { seen[key] = mt; continue; }       // first look = baseline
-        if (mt !== seen[key]) {
-          seen[key] = mt;
-          if (tdxQueues[key] && status.threeDX.pending > 0) continue;     // our own write in flight
-          const d = await driveRead(token, key);
-          if (d !== null) onChange?.(key, d);
-        }
+        if (mt === seen[key]) continue;
+        seen[key] = mt;
+        if (ownWrites[key]?.has(mt)) continue;                            // that was our own save
+        if (status.threeDX.pending > 0) continue;                         // a save is still in flight
+        const d = await driveRead(token, key);
+        if (d !== null) onChange?.(key, d);
       }
     } catch (e) { console.warn('live-update poll failed:', e.message); }
     busy = false;
