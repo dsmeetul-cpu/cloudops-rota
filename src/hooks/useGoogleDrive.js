@@ -275,7 +275,7 @@ async function getFileMeta(token, fileId) {
   return res.json();
 }
 
-export async function driveRead(token, key) {
+async function googleRead(token, key) {
   try {
     if (!folderId) folderId = await getOrCreateFolder(token);
     const filename = FILES[key];
@@ -354,7 +354,7 @@ async function writeOnce(token, key, data, { skipConflictCheck = false } = {}) {
 // and retried with backoff on transient failures (network blips, 429s, etc).
 // Throws (does not silently return null) if all retries are exhausted, so
 // the UI can show the save actually failed instead of pretending it worked.
-export async function driveWrite(token, key, data, opts = {}) {
+async function googleWrite(token, key, data, opts = {}) {
   return enqueue(key, async () => {
     const maxAttempts = 3;
     let lastErr;
@@ -380,7 +380,7 @@ export async function driveWrite(token, key, data, opts = {}) {
 // folder lookup, conflict detection, and retry-with-backoff behaviour —
 // the only difference is the payload is raw bytes, not JSON.
 
-export async function driveReadBinary(token, key) {
+async function googleReadBinary(token, key) {
   try {
     if (!folderId) folderId = await getOrCreateFolder(token);
     const filename = FILES[key];
@@ -452,7 +452,7 @@ async function writeOnceBinary(token, key, arrayBuffer, {
 
 // Public driveWriteBinary: same queueing + retry-with-backoff guarantees as
 // driveWrite, for binary payloads (ArrayBuffer/Uint8Array).
-export async function driveWriteBinary(token, key, arrayBuffer, opts = {}) {
+async function googleWriteBinary(token, key, arrayBuffer, opts = {}) {
   return enqueue(key, async () => {
     const maxAttempts = 3;
     let lastErr;
@@ -473,7 +473,7 @@ export async function driveWriteBinary(token, key, arrayBuffer, opts = {}) {
 // Before: sequential for-loop  → 24 files × ~300 ms = ~7 s
 // After:  1 folder list (pre-warms all IDs) + Promise.all = ~1-2 s
 
-export async function loadAllFromDrive(token, defaults) {
+async function googleLoadAll(token, defaults) {
   // Step 1 — ensure folder ID is resolved
   if (!folderId) folderId = await getOrCreateFolder(token);
 
@@ -505,6 +505,302 @@ export async function loadAllFromDrive(token, defaults) {
     result[key] = results[i] !== null ? results[i] : (defaults[key] ?? null);
   });
   return result;
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  STORAGE LAYER — 3DEXPERIENCE (primary) + Google Drive (temporary backup)
+// ═══════════════════════════════════════════════════════════════════════════
+//  App.js keeps calling driveRead / driveWrite / loadAllFromDrive exactly as
+//  before — nothing there has to change. Behaviour:
+//
+//   • Every save goes to BOTH places. Google Drive is still written first-class,
+//     so a 3DEXPERIENCE problem can never lose data.
+//   • Reads come from 3DEXPERIENCE; if a file isn't there yet (or 3DX is
+//     unreachable) the Google copy is used, and copied across automatically.
+//   • 'users' (logins/accounts) stays on Google Drive only, as requested.
+//   • Live updates: subscribeToChanges() polls and tells the app when another
+//     session has saved, so screens refresh without a reload.
+//   • Until configureThreeDX() is called with a token this behaves EXACTLY like
+//     the old Google-only version, so it is safe to deploy first.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Keys that never leave Google Drive (user logins / accounts).
+const GOOGLE_ONLY_KEYS = new Set(['users']);
+
+// ── 3DEXPERIENCE connection settings ────────────────────────────────────────
+// !! The `endpoints` below are PLACEHOLDERS. I could not verify the 3DDrive
+// !! REST addresses for your tenant. Run `testThreeDXConnection()` (see the
+// !! bottom of this section) and, if it fails, replace ONLY these four
+// !! functions with the paths your 3DEXPERIENCE admin / web-services docs give.
+const THREEDX = {
+  baseUrl:  'https://dsext001-eu1-215dsi0708-ifwe.3dexperience.3ds.com',
+  tenant:   'DSEXT001',
+  folderId: '13554360243800006B2748A0000E1F20',   // the CloudOps-Rota folder
+  token:    null,                                   // set via configureThreeDX()
+  endpoints: {
+    // list every file in the folder → [{ id, name, modifiedTime }]
+    list:    (c)        => `${c.baseUrl}/3ddrive/v1/folders/${c.folderId}/files`,
+    // download file content
+    download:(c, id)    => `${c.baseUrl}/3ddrive/v1/files/${id}/content`,
+    // create a new file inside the folder
+    create:  (c)        => `${c.baseUrl}/3ddrive/v1/folders/${c.folderId}/files`,
+    // replace an existing file's content
+    update:  (c, id)    => `${c.baseUrl}/3ddrive/v1/files/${id}/content`,
+  },
+};
+const tdxIds  = {};   // key -> 3DX file id
+const tdxMeta = {};   // key -> { modifiedTime }
+
+export function configureThreeDX(opts = {}) {
+  Object.assign(THREEDX, opts, { endpoints: { ...THREEDX.endpoints, ...(opts.endpoints || {}) } });
+  emitStatus();
+}
+export function setThreeDXToken(token) { THREEDX.token = token || null; emitStatus(); }
+const tdxEnabled = () => !!(THREEDX.token && THREEDX.folderId);
+const usesTdx    = (key) => tdxEnabled() && !GOOGLE_ONLY_KEYS.has(key);
+
+// ── Sync status (so the UI can show "saved to 3DX ✓ / Google ✓ / error") ────
+const status = {
+  threeDX: { enabled: false, lastOk: null, lastError: null, pending: 0 },
+  google:  { lastOk: null, lastError: null },
+};
+const statusListeners = new Set();
+function emitStatus() {
+  status.threeDX.enabled = tdxEnabled();
+  const snap = JSON.parse(JSON.stringify(status));
+  statusListeners.forEach(fn => { try { fn(snap); } catch (_) {} });
+}
+export function getSyncStatus() { status.threeDX.enabled = tdxEnabled(); return JSON.parse(JSON.stringify(status)); }
+export function onSyncStatus(fn) { statusListeners.add(fn); return () => statusListeners.delete(fn); }
+
+// ── 3DX low-level helpers ───────────────────────────────────────────────────
+async function tdxFetch(url, init = {}) {
+  const res = await fetch(url, {
+    ...init,
+    headers: { Authorization: `Bearer ${THREEDX.token}`, ...(init.headers || {}) },
+    credentials: 'include', // 3DPassport session cookie, if the tenant uses one
+  });
+  return res;
+}
+async function tdxList() {
+  const res = await tdxFetch(THREEDX.endpoints.list(THREEDX));
+  if (!res.ok) throw new Error(`3DX list failed (${res.status})`);
+  const data = await res.json();
+  const files = Array.isArray(data) ? data : (data.files || data.items || data.data || []);
+  const byName = {};
+  files.forEach(f => { byName[f.name || f.title] = { id: f.id, modifiedTime: f.modifiedTime || f.modified || f.lastModified }; });
+  Object.entries(FILES).forEach(([key, filename]) => {
+    const f = byName[filename];
+    if (f) { tdxIds[key] = f.id; if (f.modifiedTime) tdxMeta[key] = { modifiedTime: f.modifiedTime }; }
+  });
+  return byName;
+}
+async function tdxReadRaw(key, asBinary) {
+  if (!tdxIds[key]) await tdxList();
+  const id = tdxIds[key];
+  if (!id) return null;                                   // not there yet
+  const res = await tdxFetch(THREEDX.endpoints.download(THREEDX, id) + `?_t=${Date.now()}`);
+  if (!res.ok) throw new Error(`3DX read failed for ${FILES[key]} (${res.status})`);
+  return asBinary ? res.arrayBuffer() : res.json();
+}
+async function tdxWriteRaw(key, body, mimeType) {
+  if (!tdxIds[key]) await tdxList().catch(() => {});
+  const id = tdxIds[key];
+  const form = new FormData();
+  form.append('file', new Blob([body], { type: mimeType }), FILES[key]);
+  const res = id
+    ? await tdxFetch(THREEDX.endpoints.update(THREEDX, id), { method: 'PUT', body: form })
+    : await tdxFetch(THREEDX.endpoints.create(THREEDX),     { method: 'POST', body: form });
+  if (!res.ok) throw new Error(`3DX write failed for ${FILES[key]} (${res.status})`);
+  let out = {}; try { out = await res.json(); } catch (_) {}
+  if (out.id) tdxIds[key] = out.id;
+  tdxMeta[key] = { modifiedTime: out.modifiedTime || new Date().toISOString() };
+  return out;
+}
+
+// ── Per-key 3DX write queue with automatic retry of failed writes ───────────
+const tdxQueues = {};
+function tdxWrite(key, body, mimeType) {
+  status.threeDX.pending++; emitStatus();
+  const prev = tdxQueues[key] || Promise.resolve();
+  const run = prev.then(async () => {
+    let last;
+    for (let a = 1; a <= 3; a++) {
+      try { return await tdxWriteRaw(key, body, mimeType); }
+      catch (e) { last = e; if (a < 3) await sleep(500 * Math.pow(3, a - 1)); }
+    }
+    throw last;
+  });
+  tdxQueues[key] = run.catch(() => {});
+  return run.then(
+    r => { status.threeDX.pending--; status.threeDX.lastOk = Date.now(); status.threeDX.lastError = null; emitStatus(); return r; },
+    e => { status.threeDX.pending--; status.threeDX.lastError = `${FILES[key]}: ${e.message}`; emitStatus(); console.error('3DX write error:', e); throw e; }
+  );
+}
+
+// Run the Google write; record result in status. Throws exactly as before.
+async function googleTracked(fn) {
+  try { const r = await fn(); status.google.lastOk = Date.now(); status.google.lastError = null; emitStatus(); return r; }
+  catch (e) { status.google.lastError = e.message; emitStatus(); throw e; }
+}
+
+// ═══ Public API (same names/signatures App.js already uses) ═════════════════
+
+export async function driveWrite(token, key, data, opts = {}) {
+  if (!usesTdx(key)) return googleTracked(() => googleWrite(token, key, data, opts));
+  // Both at once. Google is the safety net, so its failure still throws (as
+  // today). A 3DX failure is retried, recorded in getSyncStatus(), and does
+  // NOT block the save or lose data — the Google copy is already safe.
+  const body = JSON.stringify(data, null, 2);
+  const tdx = tdxWrite(key, body, 'application/json').catch(() => null);
+  const g   = googleTracked(() => googleWrite(token, key, data, opts));
+  const [, gRes] = await Promise.all([tdx, g]);
+  return gRes;
+}
+
+export async function driveRead(token, key) {
+  if (usesTdx(key)) {
+    try {
+      const d = await tdxReadRaw(key, false);
+      if (d !== null && d !== undefined) return d;
+    } catch (e) { status.threeDX.lastError = e.message; emitStatus(); }
+  }
+  const g = await googleRead(token, key);
+  // First time seen on Google but missing on 3DX → copy across in the background.
+  if (g !== null && usesTdx(key) && !tdxIds[key]) tdxWrite(key, JSON.stringify(g, null, 2), 'application/json').catch(() => {});
+  return g;
+}
+
+export async function driveWriteBinary(token, key, arrayBuffer, opts = {}) {
+  if (!usesTdx(key)) return googleTracked(() => googleWriteBinary(token, key, arrayBuffer, opts));
+  const mime = opts.mimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  const tdx = tdxWrite(key, arrayBuffer, mime).catch(() => null);
+  const g   = googleTracked(() => googleWriteBinary(token, key, arrayBuffer, opts));
+  const [, gRes] = await Promise.all([tdx, g]);
+  return gRes;
+}
+
+export async function driveReadBinary(token, key) {
+  if (usesTdx(key)) {
+    try { const b = await tdxReadRaw(key, true); if (b) return b; }
+    catch (e) { status.threeDX.lastError = e.message; emitStatus(); }
+  }
+  const g = await googleReadBinary(token, key);
+  if (g && usesTdx(key) && !tdxIds[key]) tdxWrite(key, g, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').catch(() => {});
+  return g;
+}
+
+export async function loadAllFromDrive(token, defaults) {
+  // Google first: it's the guaranteed copy and also gives us the fallback values.
+  const google = await googleLoadAll(token, defaults);
+  if (!tdxEnabled()) return google;
+  let tdxFiles;
+  try { tdxFiles = await tdxList(); }
+  catch (e) { status.threeDX.lastError = e.message; emitStatus(); return google; }   // 3DX down → Google data
+
+  const result = { ...google };
+  await Promise.all(Object.keys(FILES).filter(k => !GOOGLE_ONLY_KEYS.has(k) && k !== 'oncallPlanning').map(async key => {
+    try {
+      if (tdxIds[key]) {
+        const d = await tdxReadRaw(key, false);
+        if (d !== null && d !== undefined) { result[key] = d; return; }
+      }
+      // Not on 3DX yet → seed it from Google so both sides match from now on.
+      if (fileIds[key]) await tdxWrite(key, JSON.stringify(google[key], null, 2), 'application/json').catch(() => {});
+    } catch (e) { status.threeDX.lastError = `${FILES[key]}: ${e.message}`; emitStatus(); }
+  }));
+  return result;
+}
+
+// ── One-off / repeatable copy: Google → 3DEXPERIENCE ────────────────────────
+// Safe to run more than once. Call from a manager-only button:
+//   await migrateGoogleToThreeDX(token, (done, total, key) => setMsg(`${done}/${total} ${key}`));
+export async function migrateGoogleToThreeDX(token, onProgress) {
+  if (!tdxEnabled()) throw new Error('3DEXPERIENCE is not configured / signed in yet.');
+  if (!folderId) folderId = await getOrCreateFolder(token);
+  await bulkLoadFileIds(token, folderId);
+  await tdxList().catch(() => {});
+  const keys = Object.keys(FILES).filter(k => !GOOGLE_ONLY_KEYS.has(k));
+  const report = { copied: [], skipped: [], failed: [] };
+  let done = 0;
+  for (const key of keys) {
+    try {
+      if (key === 'oncallPlanning') {
+        const buf = await googleReadBinary(token, key);
+        if (!buf) report.skipped.push(key);
+        else { await tdxWrite(key, buf, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); report.copied.push(key); }
+      } else {
+        const d = await googleRead(token, key);
+        if (d === null) report.skipped.push(key);
+        else { await tdxWrite(key, JSON.stringify(d, null, 2), 'application/json'); report.copied.push(key); }
+      }
+    } catch (e) { report.failed.push({ key, error: e.message }); }
+    onProgress?.(++done, keys.length, key);
+  }
+  return report;
+}
+
+// ── Live updates ─────────────────────────────────────────────────────────────
+// Polls the file list (ONE request) every `intervalMs`; when a file's
+// modifiedTime moves on and it wasn't our own save, re-reads it and calls
+// onChange(key, newData). Returns an unsubscribe function.
+//   useEffect(() => subscribeToChanges(token, {
+//     keys: ['rota','holidays','toil','timekeeping'],
+//     onChange: (key, data) => setters[key](data),
+//   }), [token]);
+export function subscribeToChanges(token, { keys, onChange, intervalMs = 15000 } = {}) {
+  let stopped = false, busy = false;
+  const watch = (keys || Object.keys(FILES)).filter(k => !GOOGLE_ONLY_KEYS.has(k) || !tdxEnabled());
+  const seen = {};
+  const tick = async () => {
+    if (stopped || busy || document.hidden) return;
+    busy = true;
+    try {
+      const useT = tdxEnabled();
+      if (useT) await tdxList(); else { if (!folderId) folderId = await getOrCreateFolder(token); await bulkLoadFileIds(token, folderId); }
+      for (const key of watch) {
+        const mt = (useT && !GOOGLE_ONLY_KEYS.has(key) ? tdxMeta[key] : fileMeta[key])?.modifiedTime;
+        if (!mt) continue;
+        if (seen[key] === undefined) { seen[key] = mt; continue; }       // first look = baseline
+        if (mt !== seen[key]) {
+          seen[key] = mt;
+          if (tdxQueues[key] && status.threeDX.pending > 0) continue;     // our own write in flight
+          const d = await driveRead(token, key);
+          if (d !== null) onChange?.(key, d);
+        }
+      }
+    } catch (e) { console.warn('live-update poll failed:', e.message); }
+    busy = false;
+  };
+  const t = setInterval(tick, intervalMs);
+  const vis = () => { if (!document.hidden) tick(); };
+  document.addEventListener('visibilitychange', vis);
+  tick();
+  return () => { stopped = true; clearInterval(t); document.removeEventListener('visibilitychange', vis); };
+}
+
+// ── Diagnostic: run once from the browser console after signing in ──────────
+//   import('./hooks/useGoogleDrive').then(m => m.testThreeDXConnection())
+export async function testThreeDXConnection() {
+  const out = { configured: tdxEnabled(), list: null, write: null, read: null, hint: '' };
+  if (!out.configured) { out.hint = 'No token — call setThreeDXToken() first.'; return out; }
+  try {
+    const files = await tdxList(); out.list = `OK (${Object.keys(files).length} files)`;
+    const probe = { ok: true, at: new Date().toISOString() };
+    FILES.__probe = '_connection_test.json';
+    await tdxWriteRaw('__probe', JSON.stringify(probe), 'application/json'); out.write = 'OK';
+    out.read = (await tdxReadRaw('__probe', false))?.ok ? 'OK' : 'FAILED';
+    delete FILES.__probe;
+  } catch (e) {
+    delete FILES.__probe;
+    out.error = e.message;
+    out.hint = /Failed to fetch|NetworkError|CORS/i.test(e.message)
+      ? 'Browser blocked the call (CORS). The 3DEXPERIENCE tenant admin must allow https://dsmeetul-cpu.github.io, or a small proxy is needed.'
+      : /401|403/.test(e.message) ? 'Signed in, but token/permissions rejected — check the token type and folder permissions.'
+      : /404/.test(e.message) ? 'Endpoint address is wrong — update THREEDX.endpoints.' : '';
+  }
+  console.table(out); return out;
 }
 
 // ── iCal export ──────────────────────────────────────────────────────────────
