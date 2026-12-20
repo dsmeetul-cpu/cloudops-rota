@@ -10,7 +10,7 @@ import {
   subscribeToChanges, onSyncStatus, getSyncStatus,
   migrateGoogleToThreeDX, testThreeDXConnection,
   pickSyncFolder, restoreSyncFolder, disconnectSyncFolder, supportsSyncFolder,
-  measureSaveTimes, sendSyncPing, setEchoResponder, echoResponderOn,
+  runFileLifecycleTest, sendSyncPing, setEchoResponder, echoResponderOn,
 } from './hooks/useGoogleDrive';
 import {
   DEFAULT_USERS, DEFAULT_HOLIDAYS, DEFAULT_INCIDENTS, DEFAULT_TIMESHEETS,
@@ -734,12 +734,14 @@ function ThreeDXPanel({ driveToken, isManager, onClose }) {
     catch (e) { if (e?.name !== 'AbortError') setMsg('Could not open folder: ' + e.message); }
   };
   const [echoOn, setEchoOn] = useState(echoResponderOn());
-  const saveSpeed = async () => {
-    setBusy(true); setMsg('Timing saves…');
+  const fileTest = async () => {
+    setBusy(true); setMsg('Running file test…');
+    const fmt = rows => rows.map(r => `${r.ok ? '✓' : '✗'} ${r.target.padEnd(7)} ${r.step.padEnd(18)} ${String(r.ms).padStart(5)} ms${r.ok ? '' : '   ← ' + r.detail}`).join('\n');
     try {
-      const r = await measureSaveTimes(driveToken, 3);
-      setMsg(`Save time (3 runs, ~20 KB file)\nFolder: ${r.folderAvg ?? '—'} ms  [${r.folderMs.join(', ')}]\nGoogle Drive: ${r.googleAvg ?? '—'} ms  [${r.googleMs.join(', ')}]\n${r.note}\nThe folder time is only the local write — the sync client uploads it afterwards. Use the round-trip test to measure that.`);
-    } catch (e) { setMsg('Test failed: ' + e.message); }
+      const rows = await runFileLifecycleTest(driveToken, (_row, all) => setMsg('Running…\n' + fmt(all)));
+      const bad = rows.filter(r => !r.ok).length;
+      setMsg(`${bad ? `✗ ${bad} step(s) failed` : '✓ All steps passed'}  (test file created and deleted — real data untouched)\n\n${fmt(rows)}\n\nTimes are the local save only; the sync client uploads afterwards — use the ping test for that.`);
+    } catch (e) { setMsg('Test failed: ' + (e?.message || e)); }
     setBusy(false);
   };
   const ping = async () => {
@@ -810,13 +812,13 @@ function ThreeDXPanel({ driveToken, isManager, onClose }) {
           <div style={{ marginTop:14, paddingTop:12, borderTop:'1px solid var(--border)' }}>
             <div style={{ fontSize:11, fontWeight:700, marginBottom:6 }}>⏱ Sync speed test</div>
             <div style={{ display:'flex', gap:6, flexWrap:'wrap' }}>
-              <button className="btn btn-secondary btn-sm" disabled={busy} onClick={saveSpeed}>Save speed</button>
+              <button className="btn btn-secondary btn-sm" disabled={busy} onClick={fileTest}>Run file test</button>
               <button className="btn btn-secondary btn-sm" disabled={busy} onClick={ping}>Send ping (computer A)</button>
               <button className={`btn btn-sm ${echoOn ? 'btn-primary' : 'btn-secondary'}`} onClick={toggleEcho}>{echoOn ? '● Replying to pings' : 'Reply to pings (computer B)'}</button>
             </div>
           </div>
         )}
-        {msg && <pre style={{ whiteSpace:'pre-wrap', fontSize:11, marginTop:12, padding:10, borderRadius:8, background:'rgba(255,255,255,0.05)' }}>{msg}</pre>}
+        {msg && <pre style={{ whiteSpace:'pre-wrap', fontFamily:'DM Mono, monospace', fontSize:11, marginTop:12, padding:10, borderRadius:8, background:'rgba(255,255,255,0.05)' }}>{msg}</pre>}
       </div>
     </div>
   );
