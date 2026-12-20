@@ -585,21 +585,72 @@ export function configureThreeDX(opts = {}) {
   emitStatus();
 }
 export function setThreeDXToken(token) { THREEDX.token = token || null; emitStatus(); }
-const tdxEnabled = () => !!(THREEDX.token && THREEDX.folderId);
+// ── Local synced folder (File System Access API) ────────────────────────────
+// The manager picks a folder that the 3D Drive desktop sync client keeps in step
+// with the shared 3DEXPERIENCE folder. The app reads/writes plain .json files in
+// it; the sync client does the uploading / distributing to other engineers.
+// Needs Chrome or Edge (Firefox / Safari don't support folder access).
+const LOCAL = { dir: null, name: '', permission: 'none' };   // permission: none | ready | needs-permission
+export const supportsSyncFolder = () => typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function';
+
+function idb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('cloudops-storage', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('handles');
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+}
+async function idbPut(k, v) { const db = await idb(); return new Promise((res, rej) => { const t = db.transaction('handles', 'readwrite'); t.objectStore('handles').put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
+async function idbGet(k)    { const db = await idb(); return new Promise((res, rej) => { const q = db.transaction('handles').objectStore('handles').get(k); q.onsuccess = () => res(q.result || null); q.onerror = () => rej(q.error); }); }
+async function idbDel(k)    { const db = await idb(); return new Promise((res) => { const t = db.transaction('handles', 'readwrite'); t.objectStore('handles').delete(k); t.oncomplete = res; }); }
+
+// Pick the synced folder (must be called from a click). Remembered on this computer.
+export async function pickSyncFolder() {
+  if (!supportsSyncFolder()) throw new Error('This browser cannot access folders. Use Chrome or Edge.');
+  const h = await window.showDirectoryPicker({ id: 'cloudops-sync', mode: 'readwrite' });
+  await idbPut('dir', h);
+  LOCAL.dir = h; LOCAL.name = h.name; LOCAL.permission = 'ready';
+  Object.keys(tdxIds).forEach(k => delete tdxIds[k]);
+  emitStatus(); return h.name;
+}
+// Re-open the remembered folder. Browsers forget write permission between visits,
+// so this may return 'needs-permission' until the user clicks (requestPermission: true).
+export async function restoreSyncFolder({ requestPermission = false } = {}) {
+  try {
+    if (!supportsSyncFolder()) return 'unsupported';
+    const h = LOCAL.dir || await idbGet('dir');
+    if (!h) { LOCAL.permission = 'none'; emitStatus(); return 'none'; }
+    let p = await h.queryPermission({ mode: 'readwrite' });
+    if (p !== 'granted' && requestPermission) p = await h.requestPermission({ mode: 'readwrite' });
+    if (p === 'granted') { LOCAL.dir = h; LOCAL.name = h.name; LOCAL.permission = 'ready'; }
+    else { LOCAL.dir = null; LOCAL.name = h.name; LOCAL.permission = 'needs-permission'; }
+    emitStatus(); return LOCAL.permission;
+  } catch (e) { console.warn('restoreSyncFolder:', e); return 'none'; }
+}
+export async function disconnectSyncFolder() { await idbDel('dir').catch(() => {}); LOCAL.dir = null; LOCAL.name = ''; LOCAL.permission = 'none'; emitStatus(); }
+
+const tdxEnabled = () => !!(LOCAL.dir || (THREEDX.token && THREEDX.folderId));
 const usesTdx    = (key) => tdxEnabled() && !GOOGLE_ONLY_KEYS.has(key);
 
 // ── Sync status (so the UI can show "saved to 3DX ✓ / Google ✓ / error") ────
 const status = {
-  threeDX: { enabled: false, lastOk: null, lastError: null, pending: 0 },
+  threeDX: { enabled: false, lastOk: null, lastError: null, pending: 0, mode: 'none', folder: '', permission: 'none', conflicts: [] },
   google:  { lastOk: null, lastError: null },
 };
 const statusListeners = new Set();
 function emitStatus() {
   status.threeDX.enabled = tdxEnabled();
+  status.threeDX.mode = LOCAL.dir ? 'folder' : (THREEDX.token ? 'api' : 'none');
+  status.threeDX.folder = LOCAL.name; status.threeDX.permission = LOCAL.permission;
   const snap = JSON.parse(JSON.stringify(status));
   statusListeners.forEach(fn => { try { fn(snap); } catch (_) {} });
 }
-export function getSyncStatus() { status.threeDX.enabled = tdxEnabled(); return JSON.parse(JSON.stringify(status)); }
+export function getSyncStatus() { emitStatusSilent(); return JSON.parse(JSON.stringify(status)); }
+function emitStatusSilent() {
+  status.threeDX.enabled = tdxEnabled();
+  status.threeDX.mode = LOCAL.dir ? 'folder' : (THREEDX.token ? 'api' : 'none');
+  status.threeDX.folder = LOCAL.name; status.threeDX.permission = LOCAL.permission;
+}
 export function onSyncStatus(fn) { statusListeners.add(fn); return () => statusListeners.delete(fn); }
 
 // ── 3DX low-level helpers ───────────────────────────────────────────────────
@@ -611,7 +662,51 @@ async function tdxFetch(url, init = {}) {
   });
   return res;
 }
+// Files the sync client creates when two people edit the same file at once,
+// e.g. "toil (1).json", "toil-conflict-….json", "toil (conflicted copy).json".
+function findConflicts(names) {
+  const out = [];
+  Object.entries(FILES).forEach(([key, fname]) => {
+    const dot = fname.lastIndexOf('.'), base = fname.slice(0, dot), ext = fname.slice(dot);
+    names.forEach(n => { if (n !== fname && n.startsWith(base) && n.endsWith(ext) && /conflict|\(\d+\)|copy|[-_ ]\d{4}/i.test(n.slice(base.length, -ext.length || undefined))) out.push(n); });
+  });
+  return out;
+}
+async function fsList() {
+  const byName = {}, names = [];
+  for await (const [name, h] of LOCAL.dir.entries()) {
+    if (h.kind !== 'file') continue;
+    names.push(name);
+    const f = await h.getFile();
+    byName[name] = { id: name, modifiedTime: String(f.lastModified) };
+  }
+  Object.entries(FILES).forEach(([key, filename]) => {
+    const f = byName[filename];
+    if (f) { tdxIds[key] = f.id; tdxMeta[key] = { modifiedTime: f.modifiedTime }; }
+  });
+  status.threeDX.conflicts = findConflicts(names);
+  return byName;
+}
+async function fsRead(key, asBinary) {
+  let fh;
+  try { fh = await LOCAL.dir.getFileHandle(FILES[key]); } catch (e) { if (e.name === 'NotFoundError') return null; throw e; }
+  const f = await fh.getFile();
+  if (f.size === 0) return null;                                   // sync client still writing it
+  tdxMeta[key] = { modifiedTime: String(f.lastModified) }; tdxIds[key] = FILES[key];
+  if (asBinary) return f.arrayBuffer();
+  try { return JSON.parse(await f.text()); }
+  catch (_) { throw new Error(`${FILES[key]} is mid-sync or unreadable`); }   // caller falls back to Google
+}
+async function fsWrite(key, body) {
+  const fh = await LOCAL.dir.getFileHandle(FILES[key], { create: true });
+  const w = await fh.createWritable();            // writes to a temp copy, swapped in on close() = atomic
+  await w.write(body); await w.close();
+  const f = await fh.getFile();
+  tdxIds[key] = FILES[key]; tdxMeta[key] = { modifiedTime: String(f.lastModified) };
+  return {};
+}
 async function tdxList() {
+  if (LOCAL.dir) return fsList();
   const res = await tdxFetch(THREEDX.endpoints.list(THREEDX));
   if (!res.ok) throw new Error(`3DX list failed (${res.status})`);
   const data = await res.json();
@@ -625,6 +720,7 @@ async function tdxList() {
   return byName;
 }
 async function tdxReadRaw(key, asBinary) {
+  if (LOCAL.dir) return fsRead(key, asBinary);
   if (!tdxIds[key]) await tdxList();
   const id = tdxIds[key];
   if (!id) return null;                                   // not there yet
@@ -633,6 +729,7 @@ async function tdxReadRaw(key, asBinary) {
   return asBinary ? res.arrayBuffer() : res.json();
 }
 async function tdxWriteRaw(key, body, mimeType) {
+  if (LOCAL.dir) return fsWrite(key, body);
   if (!tdxIds[key]) await tdxList().catch(() => {});
   const id = tdxIds[key];
   const form = new FormData();
@@ -662,7 +759,7 @@ function tdxWrite(key, body, mimeType) {
   });
   tdxQueues[key] = run.catch(() => {});
   return run.then(
-    r => { status.threeDX.pending--; status.threeDX.lastOk = Date.now(); status.threeDX.lastError = null; emitStatus(); return r; },
+    r => { status.threeDX.pending--; status.threeDX.lastOk = Date.now(); status.threeDX.lastError = null; noteOwnWrite(key); emitStatus(); return r; },
     e => { status.threeDX.pending--; status.threeDX.lastError = `${FILES[key]}: ${e.message}`; emitStatus(); console.error('3DX write error:', e); throw e; }
   );
 }
@@ -688,16 +785,25 @@ export async function driveWrite(token, key, data, opts = {}) {
   return gRes;
 }
 
+const tdxTime = (key) => Number(tdxMeta[key]?.modifiedTime) || Date.parse(tdxMeta[key]?.modifiedTime) || 0;
+const googleTime = (key) => Date.parse(fileMeta[key]?.modifiedTime || '') || 0;
+
+// Reads Google AND the synced folder and returns whichever copy is NEWER.
+// The folder can lag behind (the sync client may not have delivered someone's
+// latest save yet); reading only the folder would let a stale copy be merged
+// and written back over newer data. If one side is behind it is brought up to date.
 export async function driveRead(token, key) {
-  if (usesTdx(key)) {
-    try {
-      const d = await tdxReadRaw(key, false);
-      if (d !== null && d !== undefined) return d;
-    } catch (e) { status.threeDX.lastError = e.message; emitStatus(); }
-  }
   const g = await googleRead(token, key);
-  // First time seen on Google but missing on 3DX → copy across in the background.
-  if (g !== null && usesTdx(key) && !tdxIds[key]) tdxWrite(key, JSON.stringify(g, null, 2), 'application/json').catch(() => {});
+  if (!usesTdx(key)) return g;
+  try {
+    const l = await tdxReadRaw(key, false);
+    if (l !== null && l !== undefined) {
+      if (g === null || tdxTime(key) >= googleTime(key)) return l;           // folder copy is newest
+      tdxWrite(key, JSON.stringify(g, null, 2), 'application/json').catch(() => {});   // folder is stale → refresh it
+      return g;
+    }
+  } catch (e) { status.threeDX.lastError = e.message; emitStatus(); }
+  if (g !== null && !tdxIds[key]) tdxWrite(key, JSON.stringify(g, null, 2), 'application/json').catch(() => {});
   return g;
 }
 
@@ -712,32 +818,31 @@ export async function driveWriteBinary(token, key, arrayBuffer, opts = {}) {
 }
 
 export async function driveReadBinary(token, key) {
-  if (usesTdx(key)) {
-    try { const b = await tdxReadRaw(key, true); if (b) return b; }
-    catch (e) { status.threeDX.lastError = e.message; emitStatus(); }
-  }
   const g = await googleReadBinary(token, key);
-  if (g && usesTdx(key) && !tdxIds[key]) tdxWrite(key, g, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').catch(() => {});
+  if (!usesTdx(key)) return g;
+  try {
+    const b = await tdxReadRaw(key, true);
+    if (b && (!g || tdxTime(key) >= googleTime(key))) return b;
+    if (g && (!b || tdxTime(key) < googleTime(key))) tdxWrite(key, g, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').catch(() => {});
+  } catch (e) { status.threeDX.lastError = e.message; emitStatus(); }
   return g;
 }
 
 export async function loadAllFromDrive(token, defaults) {
-  // Google first: it's the guaranteed copy and also gives us the fallback values.
+  // Google first (guaranteed copy + gives each file's modifiedTime), then compare
+  // with the synced folder and take the NEWER copy of every file.
   const google = await googleLoadAll(token, defaults);
   if (!tdxEnabled()) return google;
-  let tdxFiles;
-  try { tdxFiles = await tdxList(); }
-  catch (e) { status.threeDX.lastError = e.message; emitStatus(); return google; }   // 3DX down → Google data
+  try { await tdxList(); }
+  catch (e) { status.threeDX.lastError = e.message; emitStatus(); return google; }
 
   const result = { ...google };
   await Promise.all(Object.keys(FILES).filter(k => !GOOGLE_ONLY_KEYS.has(k) && k !== 'oncallPlanning').map(async key => {
     try {
-      if (tdxIds[key]) {
-        const d = await tdxReadRaw(key, false);
-        if (d !== null && d !== undefined) { result[key] = d; return; }
-      }
-      // Not on 3DX yet → seed it from Google so both sides match from now on.
-      if (fileIds[key]) await tdxWrite(key, JSON.stringify(google[key], null, 2), 'application/json').catch(() => {});
+      const l = tdxIds[key] ? await tdxReadRaw(key, false) : null;
+      const gHas = !!fileIds[key];
+      if (l !== null && l !== undefined && (!gHas || tdxTime(key) >= googleTime(key))) { result[key] = l; return; }
+      if (gHas) await tdxWrite(key, JSON.stringify(google[key], null, 2), 'application/json').catch(() => {});   // seed / refresh folder
     } catch (e) { status.threeDX.lastError = `${FILES[key]}: ${e.message}`; emitStatus(); }
   }));
   return result;
@@ -779,7 +884,7 @@ export async function migrateGoogleToThreeDX(token, onProgress) {
 //     keys: ['rota','holidays','toil','timekeeping'],
 //     onChange: (key, data) => setters[key](data),
 //   }), [token]);
-export function subscribeToChanges(token, { keys, onChange, intervalMs = 15000 } = {}) {
+export function subscribeToChanges(token, { keys, onChange, intervalMs } = {}) {
   let stopped = false, busy = false;
   const watch = (keys || Object.keys(FILES)).filter(k => !GOOGLE_ONLY_KEYS.has(k) || !tdxEnabled());
   const seen = {};
@@ -805,18 +910,21 @@ export function subscribeToChanges(token, { keys, onChange, intervalMs = 15000 }
     } catch (e) { console.warn('live-update poll failed:', e.message); }
     busy = false;
   };
-  const t = setInterval(tick, intervalMs);
+  // Re-schedules itself so the speed adapts if a folder is connected later:
+  // folder checks are local and cheap (5s); Google polling is a network call (15s).
+  let timer = null;
+  const loop = async () => { await tick(); if (!stopped) timer = setTimeout(loop, intervalMs || (LOCAL.dir ? 5000 : 15000)); };
   const vis = () => { if (!document.hidden) tick(); };
   document.addEventListener('visibilitychange', vis);
-  tick();
-  return () => { stopped = true; clearInterval(t); document.removeEventListener('visibilitychange', vis); };
+  loop();
+  return () => { stopped = true; clearTimeout(timer); document.removeEventListener('visibilitychange', vis); };
 }
 
 // ── Diagnostic: run once from the browser console after signing in ──────────
 //   import('./hooks/useGoogleDrive').then(m => m.testThreeDXConnection())
 export async function testThreeDXConnection() {
   const out = { configured: tdxEnabled(), list: null, write: null, read: null, hint: '' };
-  if (!out.configured) { out.hint = 'No token — call setThreeDXToken() first.'; return out; }
+  if (!out.configured) { out.hint = 'Not connected — choose the synced folder (or set a 3DX token) first.'; return out; }
   try {
     const files = await tdxList(); out.list = `OK (${Object.keys(files).length} files)`;
     const probe = { ok: true, at: new Date().toISOString() };
