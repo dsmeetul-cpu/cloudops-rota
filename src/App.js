@@ -10,6 +10,7 @@ import {
   subscribeToChanges, onSyncStatus, getSyncStatus,
   migrateGoogleToThreeDX, testThreeDXConnection,
   pickSyncFolder, restoreSyncFolder, disconnectSyncFolder, supportsSyncFolder,
+  measureSaveTimes, sendSyncPing, setEchoResponder, echoResponderOn,
 } from './hooks/useGoogleDrive';
 import {
   DEFAULT_USERS, DEFAULT_HOLIDAYS, DEFAULT_INCIDENTS, DEFAULT_TIMESHEETS,
@@ -732,6 +733,28 @@ function ThreeDXPanel({ driveToken, isManager, onClose }) {
     try { const n = await pickSyncFolder(); setMsg(`✓ Connected to folder “${n}”. Press “Copy Google → folder” to fill it with the current data.`); }
     catch (e) { if (e?.name !== 'AbortError') setMsg('Could not open folder: ' + e.message); }
   };
+  const [echoOn, setEchoOn] = useState(echoResponderOn());
+  const saveSpeed = async () => {
+    setBusy(true); setMsg('Timing saves…');
+    try {
+      const r = await measureSaveTimes(driveToken, 3);
+      setMsg(`Save time (3 runs, ~20 KB file)\nFolder: ${r.folderAvg ?? '—'} ms  [${r.folderMs.join(', ')}]\nGoogle Drive: ${r.googleAvg ?? '—'} ms  [${r.googleMs.join(', ')}]\n${r.note}\nThe folder time is only the local write — the sync client uploads it afterwards. Use the round-trip test to measure that.`);
+    } catch (e) { setMsg('Test failed: ' + e.message); }
+    setBusy(false);
+  };
+  const ping = async () => {
+    setBusy(true); setMsg('Ping sent — waiting for the other computer to reply (it must have “Reply to pings” switched on)…');
+    try {
+      const r = await sendSyncPing(sec => setMsg(`Waiting for reply… ${sec}s`));
+      setMsg(r.ok ? `✓ Round trip: ${r.roundTripSec}s  (≈ ${r.approxOneWaySec}s each way)\nA → 3D Drive → ${r.repliedBy} → 3D Drive → A` : `✗ No reply after ${r.timeoutSec}s. Is the other computer’s folder connected and “Reply to pings” on?`);
+    } catch (e) { setMsg('Ping failed: ' + e.message); }
+    setBusy(false);
+  };
+  const toggleEcho = () => {
+    const next = !echoOn;
+    setEchoResponder(next, (getSyncStatus().threeDX.folder || 'other') + ' PC');
+    setEchoOn(next); setMsg(next ? '✓ Replying to pings. Leave this window’s tab open and run the Ping test on the other computer.' : 'Stopped replying to pings.');
+  };
   const regrant = async () => {
     const r = await restoreSyncFolder({ requestPermission: true });
     setMsg(r === 'ready' ? '✓ Folder access restored.' : 'Permission was not granted.');
@@ -783,6 +806,16 @@ function ThreeDXPanel({ driveToken, isManager, onClose }) {
           {isManager && <button className="btn btn-secondary btn-sm" disabled={busy || !st.threeDX.enabled} onClick={migrate}>Copy Google → folder</button>}
           {st.threeDX.folder && <button className="btn btn-secondary btn-sm" onClick={async () => { await disconnectSyncFolder(); setMsg('Folder disconnected — saving to Google Drive only.'); }}>Disconnect</button>}
         </div>
+        {st.threeDX.enabled && (
+          <div style={{ marginTop:14, paddingTop:12, borderTop:'1px solid var(--border)' }}>
+            <div style={{ fontSize:11, fontWeight:700, marginBottom:6 }}>⏱ Sync speed test</div>
+            <div style={{ display:'flex', gap:6, flexWrap:'wrap' }}>
+              <button className="btn btn-secondary btn-sm" disabled={busy} onClick={saveSpeed}>Save speed</button>
+              <button className="btn btn-secondary btn-sm" disabled={busy} onClick={ping}>Send ping (computer A)</button>
+              <button className={`btn btn-sm ${echoOn ? 'btn-primary' : 'btn-secondary'}`} onClick={toggleEcho}>{echoOn ? '● Replying to pings' : 'Reply to pings (computer B)'}</button>
+            </div>
+          </div>
+        )}
         {msg && <pre style={{ whiteSpace:'pre-wrap', fontSize:11, marginTop:12, padding:10, borderRadius:8, background:'rgba(255,255,255,0.05)' }}>{msg}</pre>}
       </div>
     </div>
