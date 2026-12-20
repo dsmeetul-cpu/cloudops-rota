@@ -6,7 +6,9 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import './App.css';
 import {
   initGoogleAuth, gapiLoad, loadAllFromDrive, driveWrite, driveRead,
-  generateICalFeed, downloadIcal, DriveConflictError
+  generateICalFeed, downloadIcal, DriveConflictError,
+  setThreeDXToken, subscribeToChanges, onSyncStatus, getSyncStatus,
+  migrateGoogleToThreeDX, testThreeDXConnection,
 } from './hooks/useGoogleDrive';
 import {
   DEFAULT_USERS, DEFAULT_HOLIDAYS, DEFAULT_INCIDENTS, DEFAULT_TIMESHEETS,
@@ -708,6 +710,70 @@ function useBulkSelect(items) {
   const toggleAll = () => setSelected(prev => prev.size === items.length ? new Set() : new Set(items.map(i => i.id)));
   const clearAll  = () => setSelected(new Set());
   return { selected, toggleOne, toggleAll, clearAll };
+}
+
+// ── 3DEXPERIENCE storage helpers ────────────────────────────────────────────
+// The 3DX access token is kept in sessionStorage (cleared when the tab closes).
+function restoreThreeDXToken() {
+  try { const t = sessionStorage.getItem('tdx_token'); if (t) setThreeDXToken(t); } catch (_) {}
+}
+
+// Manager-only: paste 3DX token, test the connection, copy Google → 3DX.
+function ThreeDXPanel({ driveToken, onClose }) {
+  const [tok, setTok]     = useState(() => { try { return sessionStorage.getItem('tdx_token') || ''; } catch (_) { return ''; } });
+  const [st, setSt]       = useState(getSyncStatus());
+  const [msg, setMsg]     = useState('');
+  const [busy, setBusy]   = useState(false);
+  useEffect(() => onSyncStatus(setSt), []);
+  const ago = t => t ? new Date(t).toLocaleTimeString('en-GB') : '—';
+  const saveTok = () => {
+    try { sessionStorage.setItem('tdx_token', tok.trim()); } catch (_) {}
+    setThreeDXToken(tok.trim()); setMsg(tok.trim() ? '✓ Token set for this browser session.' : 'Token cleared — saving to Google Drive only.');
+  };
+  const test = async () => {
+    setBusy(true); setMsg('Testing…');
+    try { const r = await testThreeDXConnection(); setMsg(`List: ${r.list || '✗'} · Write: ${r.write || '✗'} · Read: ${r.read || '✗'}${r.error ? `\n${r.error}` : ''}${r.hint ? `\n→ ${r.hint}` : ''}`); }
+    catch (e) { setMsg('Test failed: ' + e.message); }
+    setBusy(false);
+  };
+  const migrate = async () => {
+    if (!window.confirm('Copy every file (except user logins) from Google Drive to 3DEXPERIENCE now?')) return;
+    setBusy(true); setMsg('Starting…');
+    try {
+      const r = await migrateGoogleToThreeDX(driveToken, (d, t, k) => setMsg(`Copying ${d}/${t} — ${k}`));
+      setMsg(`Done. Copied ${r.copied.length}, skipped ${r.skipped.length} (no file yet), failed ${r.failed.length}.${r.failed.length ? '\n' + r.failed.map(f => `${f.key}: ${f.error}`).join('\n') : ''}`);
+    } catch (e) { setMsg('Copy failed: ' + e.message); }
+    setBusy(false);
+  };
+  const row = (label, ok, err, last) => (
+    <div style={{ display:'flex', justifyContent:'space-between', fontSize:12, padding:'6px 0', borderBottom:'1px solid var(--border)' }}>
+      <span>{label}</span>
+      <span style={{ color: err ? '#fca5a5' : ok ? '#6ee7b7' : 'var(--text-muted)', textAlign:'right', maxWidth:260 }}>{err ? `✗ ${err}` : ok ? `✓ ${ago(last)}` : 'not active'}</span>
+    </div>
+  );
+  return (
+    <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.6)', zIndex:9999, display:'flex', alignItems:'center', justifyContent:'center', padding:16 }} onClick={onClose}>
+      <div className="card" style={{ width:480, maxWidth:'100%', padding:20 }} onClick={e => e.stopPropagation()}>
+        <div style={{ display:'flex', justifyContent:'space-between', marginBottom:10 }}>
+          <div style={{ fontWeight:700, fontSize:15 }}>☁ 3DEXPERIENCE storage</div>
+          <button className="btn btn-secondary btn-sm" onClick={onClose}>✕</button>
+        </div>
+        <div style={{ fontSize:11, color:'var(--text-muted)', marginBottom:10 }}>
+          Every save goes to 3DEXPERIENCE <b>and</b> Google Drive (backup). User logins stay on Google Drive.
+        </div>
+        {row('3DEXPERIENCE', st.threeDX.enabled && !st.threeDX.lastError, st.threeDX.lastError, st.threeDX.lastOk)}
+        {row('Google Drive (backup)', !!st.google.lastOk && !st.google.lastError, st.google.lastError, st.google.lastOk)}
+        <label style={{ display:'block', fontSize:11, fontWeight:700, margin:'12px 0 4px' }}>3DEXPERIENCE access token</label>
+        <input className="input" type="password" value={tok} onChange={e => setTok(e.target.value)} placeholder="Paste token…" />
+        <div style={{ display:'flex', gap:6, flexWrap:'wrap', marginTop:10 }}>
+          <button className="btn btn-primary btn-sm" onClick={saveTok}>Save token</button>
+          <button className="btn btn-secondary btn-sm" disabled={busy} onClick={test}>Test connection</button>
+          <button className="btn btn-secondary btn-sm" disabled={busy || !st.threeDX.enabled} onClick={migrate}>Copy Google → 3DX</button>
+        </div>
+        {msg && <pre style={{ whiteSpace:'pre-wrap', fontSize:11, marginTop:12, padding:10, borderRadius:8, background:'rgba(255,255,255,0.05)' }}>{msg}</pre>}
+      </div>
+    </div>
+  );
 }
 
 // ── Login Screen ───────────────────────────────────────────────────────────
@@ -4598,7 +4664,7 @@ export default function App() {
       if (pics) { setProfilePics(pics); setProfilePicsState(pics); }
 
       const defaults = { users, holidays, incidents, timesheets, upgrades, wiki, glossary, contacts, payconfig, rota, swapRequests, toil, absences, overtime, logbook, documents, obsidianNotes, whatsappChats, payrollAdjustments, onCallGapLog };
-      const data = await loadAllFromDrive(token, defaults);
+      const data = await (restoreThreeDXToken(), loadAllFromDrive(token, defaults));
 
       // Only mark driveReady if users actually loaded from Drive
       // If users.json returned null (permission error, file missing) we keep
@@ -4783,9 +4849,17 @@ export default function App() {
   // the last change to a key before writing, and always write the latest
   // value at the time the timer fires (not the value from when it started).
   const SAVE_DEBOUNCE_MS = 800;
+  // Keys just updated from a LIVE UPDATE (another session's save). Their state
+  // change must not be saved straight back, or two open sessions would
+  // ping-pong the same file forever.
+  const skipSaveOnce = useRef({});
   const save = useCallback((key, data) => {
     if (!driveToken) return;
     if (!driveDataLoaded.current) return;  // ← never overwrite Drive with defaults on first render
+    if (skipSaveOnce.current[key]) {
+      const at = skipSaveOnce.current[key]; delete skipSaveOnce.current[key];
+      if (Date.now() - at < 5000) return;
+    }
     latestData.current[key] = data;
     setSyncing(true);
     if (saveTimers.current[key]) clearTimeout(saveTimers.current[key]);
@@ -4845,6 +4919,39 @@ export default function App() {
   useEffect(() => { save('whatsappChats', whatsappChats); },[whatsappChats]);
   useEffect(() => { save('permissions',   permissions);   },[permissions]);
   useEffect(() => { save('permTemplates', permTemplates); },[permTemplates]);
+
+  // ── Live updates ──────────────────────────────────────────────────────────
+  // Polls every 15s for files changed by OTHER sessions and refreshes just those
+  // screens' data. A key with an unsaved local edit is skipped (your edit wins,
+  // then the next poll picks up the merged result).
+  const applyRemote = useCallback((key, data) => {
+    if (saveTimers.current[key]) return;
+    const arr = v => Array.isArray(v) ? v : Object.values(v || {});
+    const setters = {
+      holidays: setHolidays, incidents: setIncidents, timesheets: setTimesheets, upgrades: setUpgrades,
+      wiki: setWiki, glossary: setGlossary, contacts: setContacts, payconfig: setPayconfig,
+      rota: d => setRota(sanitiseRota(d)), swapRequests: setSwapRequests, toil: d => setToil(arr(d)),
+      absences: setAbsences, overtime: d => setOvertime(arr(d)), payrollAdjustments: setPayrollAdjustments,
+      onCallGapLog: setOnCallGapLog, logbook: setLogbook, documents: setDocuments, timekeeping: setTimekeeping,
+      announcements: setAnnouncements, handoverNotes: setHandoverNotes, calendarEvents: setCalendarEvents,
+      userCalendars: setUserCalendars, permissions: setPermissions, permTemplates: setPermTemplates,
+      obsidianNotes: d => setObsidianNotes(Array.isArray(d) ? d : Object.values(d || {}).flat().filter(n => n && typeof n === 'object')),
+      whatsappChats: d => setWhatsappChats(d?.chats ?? (Array.isArray(d) ? d : [])),
+    };
+    const fn = setters[key];
+    if (!fn) return;
+    skipSaveOnce.current[key] = Date.now();
+    fn(data);
+    setLastSync(new Date());
+  }, []); // eslint-disable-line
+  useEffect(() => {
+    if (!driveToken || !driveReady) return;
+    const keys = ['holidays','incidents','timesheets','upgrades','wiki','glossary','contacts','payconfig','rota','swapRequests','toil','absences','overtime','payrollAdjustments','onCallGapLog','logbook','documents','timekeeping','announcements','handoverNotes','calendarEvents','userCalendars','permissions','permTemplates','obsidianNotes','whatsappChats'];
+    return subscribeToChanges(driveToken, { keys, onChange: applyRemote, intervalMs: 15000 });
+  }, [driveToken, driveReady, applyRemote]);
+  const [showTdx, setShowTdx] = useState(false);
+  const [tdxState, setTdxState] = useState(getSyncStatus());
+  useEffect(() => onSyncStatus(setTdxState), []);
 
   const [manualSyncing, setManualSyncing] = useState(false);
   const [syncProgress, setSyncProgress]   = useState(0);
@@ -5032,7 +5139,7 @@ export default function App() {
 
         setLoadProgress(40); setLoadStatus('Loading rota & schedules…');
         const defaults = { users, holidays, incidents, timesheets, upgrades, wiki, glossary, contacts, payconfig, rota, swapRequests, toil, absences, overtime, logbook, documents, obsidianNotes, whatsappChats, payrollAdjustments, onCallGapLog };
-        const data = await loadAllFromDrive(token, defaults);
+        const data = await (restoreThreeDXToken(), loadAllFromDrive(token, defaults));
 
         setLoadProgress(75); setLoadStatus('Applying team data…');
         if (data.users != null) setUsers(data.users);
@@ -5427,8 +5534,19 @@ export default function App() {
                 {driveToken
                   ? (syncing ? 'Syncing…' : `Synced ${lastSync ? lastSync.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}) : ''}`)
                   : connectingDrive ? 'Connecting…' : 'Drive offline'}
+                {driveToken && tdxState.threeDX.enabled && (
+                  <span title={tdxState.threeDX.lastError || 'Saving to 3DEXPERIENCE'} style={{ marginLeft:'auto', color: tdxState.threeDX.lastError ? '#fca5a5' : '#93c5fd' }}>
+                    3DX {tdxState.threeDX.lastError ? '✗' : '✓'}
+                  </span>
+                )}
               </div>
             )}
+            {isManager && driveToken && (
+              <button style={{ width:'100%', marginBottom:4, fontSize:9, padding:'3px 0', background:'rgba(96,165,250,0.1)', border:'1px solid rgba(96,165,250,0.3)', borderRadius:5, color:'#93c5fd', cursor:'pointer' }} onClick={() => setShowTdx(true)}>
+                {sidebarOpen ? '☁ 3DEXPERIENCE storage' : '☁'}
+              </button>
+            )}
+            {showTdx && <ThreeDXPanel driveToken={driveToken} onClose={() => setShowTdx(false)} />}
             {!driveToken && !connectingDrive && (
               <button style={{ width:'100%', marginBottom:4, fontSize:9, padding:'3px 0', background:'rgba(251,191,36,0.1)', border:'1px solid rgba(251,191,36,0.3)', borderRadius:5, color:'#fcd34d', cursor:'pointer' }} onClick={connectDrive}>
                 {sidebarOpen ? '📁 Reconnect Drive' : '📁'}
@@ -5494,7 +5612,7 @@ export default function App() {
                     try {
                       setSyncing(true);
                       const defaults = { users, holidays, incidents, timesheets, upgrades, wiki, glossary, contacts, payconfig, rota, swapRequests, toil, absences, overtime, logbook, documents, obsidianNotes, whatsappChats };
-                      const data = await loadAllFromDrive(driveToken, defaults);
+                      const data = await (restoreThreeDXToken(), loadAllFromDrive(driveToken, defaults));
                       const has = v => v !== null && v !== undefined;
                       if (has(data.users))         setUsers(data.users);
                       if (has(data.holidays))      setHolidays(data.holidays);
