@@ -920,6 +920,68 @@ export function subscribeToChanges(token, { keys, onChange, intervalMs } = {}) {
   return () => { stopped = true; clearTimeout(timer); document.removeEventListener('visibilitychange', vis); };
 }
 
+
+// ═══ Sync speed test ════════════════════════════════════════════════════════
+// 1) measureSaveTimes(): how long one save takes to the synced folder and to Google.
+// 2) Round trip across the 3D Drive sync, using two computers:
+//      Computer B: setEchoResponder(true)   → replies to any ping it sees in the folder
+//      Computer A: sendSyncPing(...)        → writes a ping, waits for B's reply
+//    "Round trip" = A→3D Drive→B→3D Drive→A, timed on A's clock only (no clock-skew
+//    error). One-way delivery ≈ round trip ÷ 2.
+const PING = '_sync_ping.json', PONG = '_sync_pong.json';
+async function fsWriteName(name, body) {
+  const fh = await LOCAL.dir.getFileHandle(name, { create: true });
+  const w = await fh.createWritable(); await w.write(body); await w.close();
+}
+async function fsReadName(name) {
+  try { const f = await (await LOCAL.dir.getFileHandle(name)).getFile(); if (!f.size) return null; return JSON.parse(await f.text()); }
+  catch (_) { return null; }
+}
+const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+
+export async function measureSaveTimes(token, runs = 3) {
+  const out = { folderMs: [], googleMs: [], note: '' };
+  const payload = { probe: true, pad: 'x'.repeat(20000) };   // ~20 KB, similar to a real data file
+  if (LOCAL.dir) for (let i = 0; i < runs; i++) { const t = nowMs(); await fsWriteName('_sync_savetest.json', JSON.stringify(payload)); out.folderMs.push(Math.round(nowMs() - t)); }
+  else out.note += 'No folder connected. ';
+  FILES.__synctest = '_synctest.json';
+  try { for (let i = 0; i < runs; i++) { const t = nowMs(); await googleWrite(token, '__synctest', payload, { skipConflictCheck: true }); out.googleMs.push(Math.round(nowMs() - t)); } }
+  catch (e) { out.note += 'Google write failed: ' + e.message; }
+  delete FILES.__synctest; delete fileIds.__synctest; delete fileMeta.__synctest;
+  const avg = a => a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : null;
+  out.folderAvg = avg(out.folderMs); out.googleAvg = avg(out.googleMs);
+  return out;
+}
+
+let echoTimer = null, lastEchoed = null;
+export function setEchoResponder(on, who = 'responder') {
+  clearInterval(echoTimer); echoTimer = null;
+  if (!on || !LOCAL.dir) return false;
+  echoTimer = setInterval(async () => {
+    const p = await fsReadName(PING);
+    if (p && p.id && p.id !== lastEchoed) {
+      lastEchoed = p.id;
+      await fsWriteName(PONG, JSON.stringify({ id: p.id, from: who, repliedAt: Date.now() })).catch(() => {});
+    }
+  }, 1000);
+  return true;
+}
+export const echoResponderOn = () => !!echoTimer;
+
+export async function sendSyncPing(onTick, timeoutMs = 180000) {
+  if (!LOCAL.dir) throw new Error('Connect the synced folder first.');
+  const id = String(Math.random()).slice(2, 10);
+  const t0 = nowMs();
+  await fsWriteName(PING, JSON.stringify({ id, sentAt: Date.now() }));
+  while (nowMs() - t0 < timeoutMs) {
+    await sleep(1000);
+    onTick?.(Math.round((nowMs() - t0) / 1000));
+    const r = await fsReadName(PONG);
+    if (r && r.id === id) { const rt = Math.round(nowMs() - t0); return { ok: true, roundTripSec: +(rt / 1000).toFixed(1), approxOneWaySec: +(rt / 2000).toFixed(1), repliedBy: r.from }; }
+  }
+  return { ok: false, timeoutSec: Math.round(timeoutMs / 1000) };
+}
+
 // ── Diagnostic: run once from the browser console after signing in ──────────
 //   import('./hooks/useGoogleDrive').then(m => m.testThreeDXConnection())
 export async function testThreeDXConnection() {
