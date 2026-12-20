@@ -7,8 +7,9 @@ import './App.css';
 import {
   initGoogleAuth, gapiLoad, loadAllFromDrive, driveWrite, driveRead,
   generateICalFeed, downloadIcal, DriveConflictError,
-  setThreeDXToken, subscribeToChanges, onSyncStatus, getSyncStatus,
+  subscribeToChanges, onSyncStatus, getSyncStatus,
   migrateGoogleToThreeDX, testThreeDXConnection,
+  pickSyncFolder, restoreSyncFolder, disconnectSyncFolder, supportsSyncFolder,
 } from './hooks/useGoogleDrive';
 import {
   DEFAULT_USERS, DEFAULT_HOLIDAYS, DEFAULT_INCIDENTS, DEFAULT_TIMESHEETS,
@@ -713,22 +714,27 @@ function useBulkSelect(items) {
 }
 
 // ── 3DEXPERIENCE storage helpers ────────────────────────────────────────────
-// The 3DX access token is kept in sessionStorage (cleared when the tab closes).
-function restoreThreeDXToken() {
-  try { const t = sessionStorage.getItem('tdx_token'); if (t) setThreeDXToken(t); } catch (_) {}
+// The synced 3D Drive folder is remembered in this browser. The browser may ask
+// for permission again on a new visit — that needs a click (see the panel).
+async function restoreThreeDXToken() {
+  try { await restoreSyncFolder(); } catch (_) {}
 }
 
-// Manager-only: paste 3DX token, test the connection, copy Google → 3DX.
-function ThreeDXPanel({ driveToken, onClose }) {
-  const [tok, setTok]     = useState(() => { try { return sessionStorage.getItem('tdx_token') || ''; } catch (_) { return ''; } });
+// Choose the folder that the 3D Drive sync client keeps in step with 3DEXPERIENCE.
+// Everyone can connect their own copy; copying Google → folder is manager-only.
+function ThreeDXPanel({ driveToken, isManager, onClose }) {
   const [st, setSt]       = useState(getSyncStatus());
   const [msg, setMsg]     = useState('');
   const [busy, setBusy]   = useState(false);
   useEffect(() => onSyncStatus(setSt), []);
   const ago = t => t ? new Date(t).toLocaleTimeString('en-GB') : '—';
-  const saveTok = () => {
-    try { sessionStorage.setItem('tdx_token', tok.trim()); } catch (_) {}
-    setThreeDXToken(tok.trim()); setMsg(tok.trim() ? '✓ Token set for this browser session.' : 'Token cleared — saving to Google Drive only.');
+  const choose = async () => {
+    try { const n = await pickSyncFolder(); setMsg(`✓ Connected to folder “${n}”. Press “Copy Google → folder” to fill it with the current data.`); }
+    catch (e) { if (e?.name !== 'AbortError') setMsg('Could not open folder: ' + e.message); }
+  };
+  const regrant = async () => {
+    const r = await restoreSyncFolder({ requestPermission: true });
+    setMsg(r === 'ready' ? '✓ Folder access restored.' : 'Permission was not granted.');
   };
   const test = async () => {
     setBusy(true); setMsg('Testing…');
@@ -737,7 +743,7 @@ function ThreeDXPanel({ driveToken, onClose }) {
     setBusy(false);
   };
   const migrate = async () => {
-    if (!window.confirm('Copy every file (except user logins) from Google Drive to 3DEXPERIENCE now?')) return;
+    if (!window.confirm('Copy every file (except user logins) from Google Drive into the synced folder now?')) return;
     setBusy(true); setMsg('Starting…');
     try {
       const r = await migrateGoogleToThreeDX(driveToken, (d, t, k) => setMsg(`Copying ${d}/${t} — ${k}`));
@@ -759,16 +765,23 @@ function ThreeDXPanel({ driveToken, onClose }) {
           <button className="btn btn-secondary btn-sm" onClick={onClose}>✕</button>
         </div>
         <div style={{ fontSize:11, color:'var(--text-muted)', marginBottom:10 }}>
-          Every save goes to 3DEXPERIENCE <b>and</b> Google Drive (backup). User logins stay on Google Drive.
+          Every save goes to the synced 3D Drive folder <b>and</b> Google Drive (backup). The 3D Drive sync client then shares it with the team. User logins stay on Google Drive.
         </div>
-        {row('3DEXPERIENCE', st.threeDX.enabled && !st.threeDX.lastError, st.threeDX.lastError, st.threeDX.lastOk)}
+        {!supportsSyncFolder() && <div style={{ fontSize:12, color:'#fca5a5', marginBottom:8 }}>⚠ This browser can’t access folders — use Chrome or Edge.</div>}
+        {row(st.threeDX.folder ? `Folder: ${st.threeDX.folder}` : 'Synced folder', st.threeDX.enabled && !st.threeDX.lastError, st.threeDX.lastError || (st.threeDX.permission === 'needs-permission' ? 'permission needed — click Reconnect' : ''), st.threeDX.lastOk)}
         {row('Google Drive (backup)', !!st.google.lastOk && !st.google.lastError, st.google.lastError, st.google.lastOk)}
-        <label style={{ display:'block', fontSize:11, fontWeight:700, margin:'12px 0 4px' }}>3DEXPERIENCE access token</label>
-        <input className="input" type="password" value={tok} onChange={e => setTok(e.target.value)} placeholder="Paste token…" />
-        <div style={{ display:'flex', gap:6, flexWrap:'wrap', marginTop:10 }}>
-          <button className="btn btn-primary btn-sm" onClick={saveTok}>Save token</button>
-          <button className="btn btn-secondary btn-sm" disabled={busy} onClick={test}>Test connection</button>
-          <button className="btn btn-secondary btn-sm" disabled={busy || !st.threeDX.enabled} onClick={migrate}>Copy Google → 3DX</button>
+        {st.threeDX.conflicts.length > 0 && (
+          <div style={{ fontSize:11, color:'#fcd34d', margin:'10px 0', padding:8, borderRadius:8, background:'rgba(245,158,11,0.1)' }}>
+            ⚠ The sync client created conflict copies (two people saved the same file at once):<br />{st.threeDX.conflicts.join(', ')}<br />
+            The app keeps using the main file and Google. Review these in the folder, then delete them.
+          </div>
+        )}
+        <div style={{ display:'flex', gap:6, flexWrap:'wrap', marginTop:12 }}>
+          <button className="btn btn-primary btn-sm" disabled={!supportsSyncFolder()} onClick={choose}>{st.threeDX.folder ? 'Change folder' : '📁 Choose synced folder'}</button>
+          {st.threeDX.permission === 'needs-permission' && <button className="btn btn-secondary btn-sm" onClick={regrant}>🔓 Reconnect folder</button>}
+          <button className="btn btn-secondary btn-sm" disabled={busy || !st.threeDX.enabled} onClick={test}>Test</button>
+          {isManager && <button className="btn btn-secondary btn-sm" disabled={busy || !st.threeDX.enabled} onClick={migrate}>Copy Google → folder</button>}
+          {st.threeDX.folder && <button className="btn btn-secondary btn-sm" onClick={async () => { await disconnectSyncFolder(); setMsg('Folder disconnected — saving to Google Drive only.'); }}>Disconnect</button>}
         </div>
         {msg && <pre style={{ whiteSpace:'pre-wrap', fontSize:11, marginTop:12, padding:10, borderRadius:8, background:'rgba(255,255,255,0.05)' }}>{msg}</pre>}
       </div>
@@ -4664,7 +4677,7 @@ export default function App() {
       if (pics) { setProfilePics(pics); setProfilePicsState(pics); }
 
       const defaults = { users, holidays, incidents, timesheets, upgrades, wiki, glossary, contacts, payconfig, rota, swapRequests, toil, absences, overtime, logbook, documents, obsidianNotes, whatsappChats, payrollAdjustments, onCallGapLog };
-      const data = await (restoreThreeDXToken(), loadAllFromDrive(token, defaults));
+      const data = await (await restoreThreeDXToken(), loadAllFromDrive(token, defaults));
 
       // Only mark driveReady if users actually loaded from Drive
       // If users.json returned null (permission error, file missing) we keep
@@ -4947,7 +4960,7 @@ export default function App() {
   useEffect(() => {
     if (!driveToken || !driveReady) return;
     const keys = ['holidays','incidents','timesheets','upgrades','wiki','glossary','contacts','payconfig','rota','swapRequests','toil','absences','overtime','payrollAdjustments','onCallGapLog','logbook','documents','timekeeping','announcements','handoverNotes','calendarEvents','userCalendars','permissions','permTemplates','obsidianNotes','whatsappChats'];
-    return subscribeToChanges(driveToken, { keys, onChange: applyRemote, intervalMs: 15000 });
+    return subscribeToChanges(driveToken, { keys, onChange: applyRemote });
   }, [driveToken, driveReady, applyRemote]);
   const [showTdx, setShowTdx] = useState(false);
   const [tdxState, setTdxState] = useState(getSyncStatus());
@@ -5139,7 +5152,7 @@ export default function App() {
 
         setLoadProgress(40); setLoadStatus('Loading rota & schedules…');
         const defaults = { users, holidays, incidents, timesheets, upgrades, wiki, glossary, contacts, payconfig, rota, swapRequests, toil, absences, overtime, logbook, documents, obsidianNotes, whatsappChats, payrollAdjustments, onCallGapLog };
-        const data = await (restoreThreeDXToken(), loadAllFromDrive(token, defaults));
+        const data = await (await restoreThreeDXToken(), loadAllFromDrive(token, defaults));
 
         setLoadProgress(75); setLoadStatus('Applying team data…');
         if (data.users != null) setUsers(data.users);
@@ -5541,12 +5554,12 @@ export default function App() {
                 )}
               </div>
             )}
-            {isManager && driveToken && (
-              <button style={{ width:'100%', marginBottom:4, fontSize:9, padding:'3px 0', background:'rgba(96,165,250,0.1)', border:'1px solid rgba(96,165,250,0.3)', borderRadius:5, color:'#93c5fd', cursor:'pointer' }} onClick={() => setShowTdx(true)}>
-                {sidebarOpen ? '☁ 3DEXPERIENCE storage' : '☁'}
+            {driveToken && (
+              <button style={{ width:'100%', marginBottom:4, fontSize:9, padding:'3px 0', background: tdxState.threeDX.permission === 'needs-permission' ? 'rgba(251,191,36,0.15)' : 'rgba(96,165,250,0.1)', border:'1px solid rgba(96,165,250,0.3)', borderRadius:5, color: tdxState.threeDX.permission === 'needs-permission' ? '#fcd34d' : '#93c5fd', cursor:'pointer' }} onClick={() => setShowTdx(true)}>
+                {sidebarOpen ? (tdxState.threeDX.permission === 'needs-permission' ? '🔓 Reconnect 3D Drive folder' : '☁ 3D Drive folder') : '☁'}
               </button>
             )}
-            {showTdx && <ThreeDXPanel driveToken={driveToken} onClose={() => setShowTdx(false)} />}
+            {showTdx && <ThreeDXPanel driveToken={driveToken} isManager={isManager} onClose={() => setShowTdx(false)} />}
             {!driveToken && !connectingDrive && (
               <button style={{ width:'100%', marginBottom:4, fontSize:9, padding:'3px 0', background:'rgba(251,191,36,0.1)', border:'1px solid rgba(251,191,36,0.3)', borderRadius:5, color:'#fcd34d', cursor:'pointer' }} onClick={connectDrive}>
                 {sidebarOpen ? '📁 Reconnect Drive' : '📁'}
@@ -5612,7 +5625,7 @@ export default function App() {
                     try {
                       setSyncing(true);
                       const defaults = { users, holidays, incidents, timesheets, upgrades, wiki, glossary, contacts, payconfig, rota, swapRequests, toil, absences, overtime, logbook, documents, obsidianNotes, whatsappChats };
-                      const data = await (restoreThreeDXToken(), loadAllFromDrive(driveToken, defaults));
+                      const data = await (await restoreThreeDXToken(), loadAllFromDrive(driveToken, defaults));
                       const has = v => v !== null && v !== undefined;
                       if (has(data.users))         setUsers(data.users);
                       if (has(data.holidays))      setHolidays(data.holidays);
