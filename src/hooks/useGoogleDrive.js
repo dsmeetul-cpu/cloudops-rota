@@ -1,23 +1,3 @@
-// src/hooks/useGoogleDrive.js
-// Google Drive API integration - stores all data as JSON files in Drive
-
-// ── OAuth scope ───────────────────────────────────────────────────────────
-// This USED to be 'drive.file', which only grants access to files the
-// current Google account created (or explicitly opened via a Picker) —
-// NOT files merely shared with them through Drive's normal Share dialog.
-// Since the "CloudOps-Rota" folder was created under one person's account
-// (whoever ran the app first), every other user got 403s on every file they
-// didn't personally create, even after the folder was shared with them.
-//
-// Full 'drive' scope respects real Drive sharing/ACLs instead, so once the
-// folder is actually shared (Editor) with each person's Google account,
-// they can read/write it like any other shared Drive file.
-//
-// This is a "restricted" scope, so Google will show an "unverified app"
-// warning to anyone who isn't listed as a Test user in the Cloud Console's
-// OAuth consent screen (Audience tab) — add every engineer's email there.
-// Test users can click through the warning; verification isn't required
-// until this needs to scale past ~100 users.
 const SCOPES = 'https://www.googleapis.com/auth/drive';
 const FOLDER_NAME = 'CloudOps-Rota';
 const FILES = {
@@ -525,6 +505,17 @@ async function googleLoadAll(token, defaults) {
 //     the old Google-only version, so it is safe to deploy first.
 // ═══════════════════════════════════════════════════════════════════════════
 
+// ── Storage mode ───────────────────────────────────────────────────────────
+//  'folder' (default): the synced 3D Drive folder is the MAIN store. Reads come
+//     from it; Google Drive is written in the background as a backup and is only
+//     READ for files the folder doesn't have (and for logins).
+//  'newest': extra-safe — every read also checks the Google backup and uses the
+//     newer copy. Slower, but protects against the sync client being behind.
+let STORAGE_MODE = 'folder';
+try { STORAGE_MODE = localStorage.getItem('cr_storage_mode') === 'newest' ? 'newest' : 'folder'; } catch (_) {}
+export const getStorageMode = () => STORAGE_MODE;
+export function setStorageMode(m) { STORAGE_MODE = m === 'newest' ? 'newest' : 'folder'; try { localStorage.setItem('cr_storage_mode', STORAGE_MODE); } catch (_) {} emitStatus(); }
+
 // Keys that never leave Google Drive (user logins / accounts).
 const GOOGLE_ONLY_KEYS = new Set(['users']);
 
@@ -774,15 +765,21 @@ async function googleTracked(fn) {
 
 export async function driveWrite(token, key, data, opts = {}) {
   if (!usesTdx(key)) { const r = await googleTracked(() => googleWrite(token, key, data, opts)); noteOwnWrite(key); return r; }
-  // Both at once. Google is the safety net, so its failure still throws (as
-  // today). A 3DX failure is retried, recorded in getSyncStatus(), and does
-  // NOT block the save or lose data — the Google copy is already safe.
   const body = JSON.stringify(data, null, 2);
-  const tdx = tdxWrite(key, body, 'application/json').catch(() => null);
-  const g   = googleTracked(() => googleWrite(token, key, data, opts));
-  const [, gRes] = await Promise.all([tdx, g]);
+  // FOLDER IS THE MAIN STORE. The save counts as done when the folder write succeeds.
+  // The Google copy is a background backup: it runs in parallel, is never allowed to
+  // fail the save, and skips conflict checks (everyone's backup writes the same file;
+  // last writer simply wins — the backup is not used for merging in folder mode).
+  const backup = googleTracked(() => googleWrite(token, key, data, { ...opts, skipConflictCheck: true })).catch(e => { console.warn('Backup write failed:', e.message); return null; });
+  let primaryErr = null;
+  try { await tdxWrite(key, body, 'application/json'); } catch (e) { primaryErr = e; }
+  const gRes = await backup;
   noteOwnWrite(key);
-  return gRes;
+  if (primaryErr) {
+    // Folder failed. If the backup took it the data is safe, but tell the person.
+    throw new Error(`Could not save to the 3D Drive folder (${primaryErr.message}). ${gRes ? 'A backup copy was saved.' : 'Nothing was saved.'}`);
+  }
+  return gRes || {};
 }
 
 const tdxTime = (key) => Number(tdxMeta[key]?.modifiedTime) || Date.parse(tdxMeta[key]?.modifiedTime) || 0;
@@ -793,13 +790,24 @@ const googleTime = (key) => Date.parse(fileMeta[key]?.modifiedTime || '') || 0;
 // latest save yet); reading only the folder would let a stale copy be merged
 // and written back over newer data. If one side is behind it is brought up to date.
 export async function driveRead(token, key) {
+  if (!usesTdx(key)) return googleRead(token, key);
+  if (STORAGE_MODE === 'folder') {
+    // Main store first; Google is only consulted if the folder has no usable copy.
+    try {
+      const l = await tdxReadRaw(key, false);
+      if (l !== null && l !== undefined) return l;
+    } catch (e) { status.threeDX.lastError = e.message; emitStatus(); }
+    const g = await googleRead(token, key);
+    if (g !== null) tdxWrite(key, JSON.stringify(g, null, 2), 'application/json').catch(() => {});   // seed the folder
+    return g;
+  }
+  // 'newest' mode — compare both, take the newer, bring the older one up to date.
   const g = await googleRead(token, key);
-  if (!usesTdx(key)) return g;
   try {
     const l = await tdxReadRaw(key, false);
     if (l !== null && l !== undefined) {
-      if (g === null || tdxTime(key) >= googleTime(key)) return l;           // folder copy is newest
-      tdxWrite(key, JSON.stringify(g, null, 2), 'application/json').catch(() => {});   // folder is stale → refresh it
+      if (g === null || tdxTime(key) >= googleTime(key)) return l;
+      tdxWrite(key, JSON.stringify(g, null, 2), 'application/json').catch(() => {});
       return g;
     }
   } catch (e) { status.threeDX.lastError = e.message; emitStatus(); }
@@ -808,18 +816,27 @@ export async function driveRead(token, key) {
 }
 
 export async function driveWriteBinary(token, key, arrayBuffer, opts = {}) {
-  if (!usesTdx(key)) return googleTracked(() => googleWriteBinary(token, key, arrayBuffer, opts));
+  if (!usesTdx(key)) { const r = await googleTracked(() => googleWriteBinary(token, key, arrayBuffer, opts)); noteOwnWrite(key); return r; }
   const mime = opts.mimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-  const tdx = tdxWrite(key, arrayBuffer, mime).catch(() => null);
-  const g   = googleTracked(() => googleWriteBinary(token, key, arrayBuffer, opts));
-  const [, gRes] = await Promise.all([tdx, g]);
+  const backup = googleTracked(() => googleWriteBinary(token, key, arrayBuffer, { ...opts, skipConflictCheck: true })).catch(e => { console.warn('Backup write failed:', e.message); return null; });
+  let primaryErr = null;
+  try { await tdxWrite(key, arrayBuffer, mime); } catch (e) { primaryErr = e; }
+  const gRes = await backup;
   noteOwnWrite(key);
-  return gRes;
+  if (primaryErr) throw new Error(`Could not save to the 3D Drive folder (${primaryErr.message}). ${gRes ? 'A backup copy was saved.' : 'Nothing was saved.'}`);
+  return gRes || {};
 }
 
 export async function driveReadBinary(token, key) {
+  if (!usesTdx(key)) return googleReadBinary(token, key);
+  if (STORAGE_MODE === 'folder') {
+    try { const b = await tdxReadRaw(key, true); if (b) return b; }
+    catch (e) { status.threeDX.lastError = e.message; emitStatus(); }
+    const g = await googleReadBinary(token, key);
+    if (g) tdxWrite(key, g, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').catch(() => {});
+    return g;
+  }
   const g = await googleReadBinary(token, key);
-  if (!usesTdx(key)) return g;
   try {
     const b = await tdxReadRaw(key, true);
     if (b && (!g || tdxTime(key) >= googleTime(key))) return b;
@@ -828,21 +845,64 @@ export async function driveReadBinary(token, key) {
   return g;
 }
 
+// Fetch only the named keys from Google (used for logins + any file the folder lacks).
+async function googleFetchKeys(token, keys) {
+  if (!folderId) folderId = await getOrCreateFolder(token);
+  await bulkLoadFileIds(token, folderId);
+  const out = {};
+  await Promise.all(keys.map(async key => {
+    try {
+      const id = fileIds[key]; if (!id) return;
+      const res = await fetch(`https://www.googleapis.com/drive/v3/files/${id}?alt=media`, { headers: { Authorization: `Bearer ${token}` } });
+      if (res.ok) out[key] = await res.json();
+    } catch (_) {}
+  }));
+  return out;
+}
+
 export async function loadAllFromDrive(token, defaults) {
-  // Google first (guaranteed copy + gives each file's modifiedTime), then compare
-  // with the synced folder and take the NEWER copy of every file.
+  if (!tdxEnabled() || STORAGE_MODE === 'newest') return loadCompare(token, defaults);
+
+  // ── Folder is the main store ──
+  const keys = Object.keys(FILES);
+  const result = {};
+  keys.forEach(k => { result[k] = defaults[k] ?? null; });
+  let haveList = true;
+  try { await tdxList(); } catch (e) { haveList = false; status.threeDX.lastError = e.message; emitStatus(); }
+
+  const fromFolder = {};
+  if (haveList) {
+    await Promise.all(keys.filter(k => !GOOGLE_ONLY_KEYS.has(k) && k !== 'oncallPlanning').map(async key => {
+      try { if (tdxIds[key]) { const d = await tdxReadRaw(key, false); if (d !== null && d !== undefined) fromFolder[key] = d; } }
+      catch (e) { status.threeDX.lastError = `${FILES[key]}: ${e.message}`; emitStatus(); }
+    }));
+  }
+  // Google only for: logins, and anything the folder doesn't have a usable copy of.
+  const need = keys.filter(k => k !== 'oncallPlanning' && (GOOGLE_ONLY_KEYS.has(k) || !(k in fromFolder)));
+  const fromGoogle = await googleFetchKeys(token, need);
+  keys.forEach(k => {
+    if (k in fromFolder) result[k] = fromFolder[k];
+    else if (k in fromGoogle) {
+      result[k] = fromGoogle[k];
+      if (!GOOGLE_ONLY_KEYS.has(k) && haveList) tdxWrite(k, JSON.stringify(fromGoogle[k], null, 2), 'application/json').catch(() => {});   // seed folder
+    }
+  });
+  return result;
+}
+
+// Original compare-both load: used when no folder is connected, or in 'newest' mode.
+async function loadCompare(token, defaults) {
   const google = await googleLoadAll(token, defaults);
   if (!tdxEnabled()) return google;
   try { await tdxList(); }
   catch (e) { status.threeDX.lastError = e.message; emitStatus(); return google; }
-
   const result = { ...google };
   await Promise.all(Object.keys(FILES).filter(k => !GOOGLE_ONLY_KEYS.has(k) && k !== 'oncallPlanning').map(async key => {
     try {
       const l = tdxIds[key] ? await tdxReadRaw(key, false) : null;
       const gHas = !!fileIds[key];
       if (l !== null && l !== undefined && (!gHas || tdxTime(key) >= googleTime(key))) { result[key] = l; return; }
-      if (gHas) await tdxWrite(key, JSON.stringify(google[key], null, 2), 'application/json').catch(() => {});   // seed / refresh folder
+      if (gHas) await tdxWrite(key, JSON.stringify(google[key], null, 2), 'application/json').catch(() => {});
     } catch (e) { status.threeDX.lastError = `${FILES[key]}: ${e.message}`; emitStatus(); }
   }));
   return result;
@@ -988,7 +1048,7 @@ export async function sendSyncPing(onTick, timeoutMs = 180000) {
 // deletes → confirms it is gone, timing every step and reporting the exact error
 // if one fails. Runs against the synced folder AND Google Drive. Never touches
 // real data files (the test file is named _lifecycle_test_<random>.json).
-export async function runFileLifecycleTest(token, onStep) {
+export async function runFileLifecycleTest(token, onStep, opts = {}) {
   const results = [];
   const rec = async (target, step, fn) => {
     const t = nowMs(); let ok = true, detail = '';
@@ -1018,6 +1078,7 @@ export async function runFileLifecycleTest(token, onStep) {
     results.push({ target: 'Folder', step: 'Skipped', ms: 0, ok: false, detail: 'No folder connected' }); onStep?.(results[results.length - 1], results);
   }
 
+  if (opts.folderOnly) return results;
   // ── Google Drive ──
   const H = { Authorization: `Bearer ${token}` };
   let gid = null;
