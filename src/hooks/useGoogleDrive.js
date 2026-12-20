@@ -982,6 +982,70 @@ export async function sendSyncPing(onTick, timeoutMs = 180000) {
   return { ok: false, timeoutSec: Math.round(timeoutMs / 1000) };
 }
 
+
+// ═══ File lifecycle test ════════════════════════════════════════════════════
+// Creates a throw-away test file, then writes → reads back → edits → reads back →
+// deletes → confirms it is gone, timing every step and reporting the exact error
+// if one fails. Runs against the synced folder AND Google Drive. Never touches
+// real data files (the test file is named _lifecycle_test_<random>.json).
+export async function runFileLifecycleTest(token, onStep) {
+  const results = [];
+  const rec = async (target, step, fn) => {
+    const t = nowMs(); let ok = true, detail = '';
+    try { const r = await fn(); if (r === false) { ok = false; detail = 'check failed'; } else if (typeof r === 'string') detail = r; }
+    catch (e) { ok = false; detail = `${e?.name || 'Error'}: ${e?.message || e}`; }
+    const row = { target, step, ms: Math.round(nowMs() - t), ok, detail };
+    results.push(row); onStep?.(row, results);
+    return ok;
+  };
+  const id = Math.random().toString(36).slice(2, 8);
+  const name = `_lifecycle_test_${id}.json`;
+  const v1 = JSON.stringify({ stage: 'created', id, pad: 'x'.repeat(20000) });
+  const v2 = JSON.stringify({ stage: 'edited',  id, pad: 'y'.repeat(20000) });
+
+  // ── Synced folder ──
+  if (LOCAL.dir) {
+    const dir = LOCAL.dir; let fh;
+    let go = await rec('Folder', 'Create file', async () => { fh = await dir.getFileHandle(name, { create: true }); });
+    if (go) go = await rec('Folder', 'Write', async () => { const w = await fh.createWritable(); await w.write(v1); await w.close(); });
+    if (go) go = await rec('Folder', 'Read back', async () => (await (await fh.getFile()).text()) === v1);
+    if (go) go = await rec('Folder', 'Edit (overwrite)', async () => { const w = await fh.createWritable(); await w.write(v2); await w.close(); });
+    if (go) go = await rec('Folder', 'Read back edit', async () => (await (await fh.getFile()).text()) === v2);
+    // always try to clean up, even if an earlier step failed
+    await rec('Folder', 'Delete', async () => { await dir.removeEntry(name); });
+    await rec('Folder', 'Confirm deleted', async () => { try { await dir.getFileHandle(name); return false; } catch (e) { return e.name === 'NotFoundError'; } });
+  } else {
+    results.push({ target: 'Folder', step: 'Skipped', ms: 0, ok: false, detail: 'No folder connected' }); onStep?.(results[results.length - 1], results);
+  }
+
+  // ── Google Drive ──
+  const H = { Authorization: `Bearer ${token}` };
+  let gid = null;
+  const upload = async (method, fileId, body) => {
+    if (!folderId) folderId = await getOrCreateFolder(token);
+    const form = new FormData();
+    form.append('metadata', new Blob([JSON.stringify(fileId ? { name } : { name, parents: [folderId] })], { type: 'application/json' }));
+    form.append('file', new Blob([body], { type: 'application/json' }));
+    const url = fileId
+      ? `https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=multipart&fields=id`
+      : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id';
+    const res = await fetch(url, { method, headers: H, body: form });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(j?.error?.message || res.statusText);
+    return j.id;
+  };
+  const dl = async () => { const res = await fetch(`https://www.googleapis.com/drive/v3/files/${gid}?alt=media&_t=${Date.now()}`, { headers: H }); if (!res.ok) throw new Error(`HTTP ${res.status}`); return res.text(); };
+  let g = await rec('Google', 'Create + write', async () => { gid = await upload('POST', null, v1); return !!gid; });
+  if (g) g = await rec('Google', 'Read back', async () => (await dl()) === v1);
+  if (g) g = await rec('Google', 'Edit (overwrite)', async () => { await upload('PATCH', gid, v2); });
+  if (g) g = await rec('Google', 'Read back edit', async () => (await dl()) === v2);
+  if (gid) {
+    await rec('Google', 'Delete', async () => { const res = await fetch(`https://www.googleapis.com/drive/v3/files/${gid}`, { method: 'DELETE', headers: H }); if (!res.ok && res.status !== 204) throw new Error(`HTTP ${res.status}`); });
+    await rec('Google', 'Confirm deleted', async () => { const res = await fetch(`https://www.googleapis.com/drive/v3/files/${gid}?fields=id,trashed`, { headers: H }); if (res.status === 404) return true; const j = await res.json().catch(() => ({})); return !!j.trashed; });
+  }
+  return results;
+}
+
 // ── Diagnostic: run once from the browser console after signing in ──────────
 //   import('./hooks/useGoogleDrive').then(m => m.testThreeDXConnection())
 export async function testThreeDXConnection() {
