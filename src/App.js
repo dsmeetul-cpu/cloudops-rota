@@ -11,6 +11,7 @@ import {
   migrateGoogleToThreeDX, testThreeDXConnection,
   pickSyncFolder, restoreSyncFolder, disconnectSyncFolder, supportsSyncFolder,
   runFileLifecycleTest, sendSyncPing, setEchoResponder, echoResponderOn,
+  getStorageMode, setStorageMode,
 } from './hooks/useGoogleDrive';
 import {
   DEFAULT_USERS, DEFAULT_HOLIDAYS, DEFAULT_INCIDENTS, DEFAULT_TIMESHEETS,
@@ -734,11 +735,12 @@ function ThreeDXPanel({ driveToken, isManager, onClose }) {
     catch (e) { if (e?.name !== 'AbortError') setMsg('Could not open folder: ' + e.message); }
   };
   const [echoOn, setEchoOn] = useState(echoResponderOn());
+  const [safeMode, setSafeMode] = useState(getStorageMode() === 'newest');
   const fileTest = async () => {
     setBusy(true); setMsg('Running file test…');
     const fmt = rows => rows.map(r => `${r.ok ? '✓' : '✗'} ${r.target.padEnd(7)} ${r.step.padEnd(18)} ${String(r.ms).padStart(5)} ms${r.ok ? '' : '   ← ' + r.detail}`).join('\n');
     try {
-      const rows = await runFileLifecycleTest(driveToken, (_row, all) => setMsg('Running…\n' + fmt(all)));
+      const rows = await runFileLifecycleTest(driveToken, (_row, all) => setMsg('Running…\n' + fmt(all)), { folderOnly: !isManager });
       const bad = rows.filter(r => !r.ok).length;
       setMsg(`${bad ? `✗ ${bad} step(s) failed` : '✓ All steps passed'}  (test file created and deleted — real data untouched)\n\n${fmt(rows)}\n\nTimes are the local save only; the sync client uploads afterwards — use the ping test for that.`);
     } catch (e) { setMsg('Test failed: ' + (e?.message || e)); }
@@ -790,15 +792,23 @@ function ThreeDXPanel({ driveToken, isManager, onClose }) {
           <button className="btn btn-secondary btn-sm" onClick={onClose}>✕</button>
         </div>
         <div style={{ fontSize:11, color:'var(--text-muted)', marginBottom:10 }}>
-          Every save goes to the synced 3D Drive folder <b>and</b> Google Drive (backup). The 3D Drive sync client then shares it with the team. User logins stay on Google Drive.
+          {isManager
+            ? <>The synced 3D Drive folder is the <b>main store</b>. Every save also goes to Google Drive in the background as a backup. Logins stay on Google Drive.</>
+            : <>Your changes are saved to the shared 3D Drive folder and shared with the team automatically.</>}
         </div>
         {!supportsSyncFolder() && <div style={{ fontSize:12, color:'#fca5a5', marginBottom:8 }}>⚠ This browser can’t access folders — use Chrome or Edge.</div>}
         {row(st.threeDX.folder ? `Folder: ${st.threeDX.folder}` : 'Synced folder', st.threeDX.enabled && !st.threeDX.lastError, st.threeDX.lastError || (st.threeDX.permission === 'needs-permission' ? 'permission needed — click Reconnect' : ''), st.threeDX.lastOk)}
-        {row('Google Drive (backup)', !!st.google.lastOk && !st.google.lastError, st.google.lastError, st.google.lastOk)}
+        {isManager && row('Google Drive (backup)', !!st.google.lastOk && !st.google.lastError, st.google.lastError, st.google.lastOk)}
+        {isManager && (
+          <label style={{ display:'flex', gap:8, alignItems:'flex-start', fontSize:11, margin:'10px 0', cursor:'pointer' }}>
+            <input type="checkbox" checked={safeMode} onChange={e => { setStorageMode(e.target.checked ? 'newest' : 'folder'); setSafeMode(e.target.checked); }} style={{ marginTop:2 }} />
+            <span><b>Extra-safe reads</b> — also check the Google backup on every read and use whichever copy is newer. Slower, but protects against the sync client being behind. Turn on if you see lost edits or conflict copies.</span>
+          </label>
+        )}
         {st.threeDX.conflicts.length > 0 && (
           <div style={{ fontSize:11, color:'#fcd34d', margin:'10px 0', padding:8, borderRadius:8, background:'rgba(245,158,11,0.1)' }}>
             ⚠ The sync client created conflict copies (two people saved the same file at once):<br />{st.threeDX.conflicts.join(', ')}<br />
-            The app keeps using the main file and Google. Review these in the folder, then delete them.
+            The app keeps using the main file. Review these in the folder, then delete them.
           </div>
         )}
         <div style={{ display:'flex', gap:6, flexWrap:'wrap', marginTop:12 }}>
@@ -806,7 +816,7 @@ function ThreeDXPanel({ driveToken, isManager, onClose }) {
           {st.threeDX.permission === 'needs-permission' && <button className="btn btn-secondary btn-sm" onClick={regrant}>🔓 Reconnect folder</button>}
           <button className="btn btn-secondary btn-sm" disabled={busy || !st.threeDX.enabled} onClick={test}>Test</button>
           {isManager && <button className="btn btn-secondary btn-sm" disabled={busy || !st.threeDX.enabled} onClick={migrate}>Copy Google → folder</button>}
-          {st.threeDX.folder && <button className="btn btn-secondary btn-sm" onClick={async () => { await disconnectSyncFolder(); setMsg('Folder disconnected — saving to Google Drive only.'); }}>Disconnect</button>}
+          {st.threeDX.folder && <button className="btn btn-secondary btn-sm" onClick={async () => { await disconnectSyncFolder(); setMsg(isManager ? 'Folder disconnected — saving to Google Drive only.' : 'Folder disconnected.'); }}>Disconnect</button>}
         </div>
         {st.threeDX.enabled && (
           <div style={{ marginTop:14, paddingTop:12, borderTop:'1px solid var(--border)' }}>
@@ -839,7 +849,7 @@ function ThreeDXPanel({ driveToken, isManager, onClose }) {
 //     expired or was never fully granted. This DOES need urgent, actionable
 //     visibility, with the actual fix front and center (reconnect), not just
 //     a "retry" that will fail again for the same reason.
-function SyncErrorBanner({ syncErrors, onRetry, onReconnect }) {
+function SyncErrorBanner({ syncErrors, onRetry, onReconnect, isManager }) {
   const [expanded, setExpanded] = useState(false);
   const [dismissedNotice, setDismissedNotice] = useState(false);
 
@@ -858,10 +868,12 @@ function SyncErrorBanner({ syncErrors, onRetry, onReconnect }) {
             <div style={{ fontSize: 18, flexShrink: 0 }}>⚠️</div>
             <div style={{ flex: 1, minWidth: 240 }}>
               <div style={{ fontSize: 13, fontWeight: 800 }}>
-                {realErrors.length} change{realErrors.length !== 1 ? 's' : ''} {realErrors.length !== 1 ? "aren't" : "isn't"} syncing to Google Drive
+                {realErrors.length} change{realErrors.length !== 1 ? 's' : ''} {realErrors.length !== 1 ? "aren't" : "isn't"} {isManager ? 'syncing to storage' : 'being saved'}
               </div>
               <div style={{ fontSize: 11.5, opacity: 0.9, marginTop: 2 }}>
-                This almost always means your Google Drive access has expired or wasn't fully granted — signing out and back in (through the Google permission screen) usually fixes it.
+                {isManager
+                  ? "Either the 3D Drive folder lost access (use ☁ 3D Drive folder → Reconnect) or the Google backup access expired — signing out and back in usually fixes the latter."
+                  : "Your connection to the shared team storage may have dropped. Try Retry, or click “☁ 3D Drive folder” in the sidebar and reconnect. If it keeps happening, tell Meetul."}
               </div>
             </div>
             <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
@@ -875,7 +887,7 @@ function SyncErrorBanner({ syncErrors, onRetry, onReconnect }) {
               </button>
               <button onClick={onReconnect}
                 style={{ padding: '6px 14px', background: '#fff', border: 'none', borderRadius: 7, color: '#991b1b', fontSize: 11.5, fontWeight: 800, cursor: 'pointer' }}>
-                🔓 Reconnect Drive access
+                {isManager ? '🔓 Reconnect Drive access' : '🔓 Reconnect'}
               </button>
             </div>
           </div>
@@ -883,7 +895,7 @@ function SyncErrorBanner({ syncErrors, onRetry, onReconnect }) {
             <div style={{ padding: '0 18px 12px', display: 'flex', flexDirection: 'column', gap: 4 }}>
               {realErrors.map(([key, msg]) => (
                 <div key={key} style={{ fontSize: 11, background: 'rgba(0,0,0,0.18)', borderRadius: 6, padding: '6px 10px' }}>
-                  <strong>{key}:</strong> {msg}
+                  <strong>{key}:</strong> {isManager ? msg : 'not saved — will retry'}
                 </div>
               ))}
             </div>
@@ -1081,7 +1093,7 @@ function LoginScreen({ onLogin, driveToken, onConnectDrive, users, connectingDri
               onClick={() => setShowForgot(true)}>🔑 Forgot Password?</button>
             <button className="btn btn-secondary btn-sm" style={{ width: '100%', marginTop: 8 }}
               onClick={openDiagnostics} disabled={!driveToken}
-              title={driveToken ? 'See recorded login attempts and failure reasons' : 'Connect to Drive first'}>
+              title={driveToken ? 'See recorded login attempts and failure reasons' : 'Not connected yet'}>
               🔍 Trouble logging in? View event logs
             </button>
             {registryLoadFailed ? (
@@ -1110,7 +1122,7 @@ function LoginScreen({ onLogin, driveToken, onConnectDrive, users, connectingDri
       {showDiag && (
         <Modal title="🔍 Login Event Logs" onClose={() => setShowDiag(false)} wide>
           <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 14 }}>
-            Recent login attempts across every user and device — this reads directly from Drive,
+            Recent login attempts across every user and device — this reads directly from team storage,
             so it works even while you're stuck on this screen.
           </div>
           {diagLoading ? (
@@ -2155,7 +2167,7 @@ function Absence({ users, absences, setAbsences, currentUser, isManager, driveTo
 
   return (
     <div>
-      <PageHeader title="Absence &amp; Sickness" sub="Track all absences and sickness — synced to Google Sheet"
+      <PageHeader title="Absence &amp; Sickness" sub={isManager ? 'Track all absences and sickness — synced to Google Sheet' : 'Track all absences and sickness'}
         actions={<>
           {isManager && selected.size > 0 && <button className="btn btn-danger btn-sm" onClick={deleteBulk}>🗑 Delete {selected.size}</button>}
           {isManager && driveToken && <button className="btn btn-secondary btn-sm" onClick={loadFromSheet} disabled={syncing}>{syncing ? '⏳' : '📥'} Load from Sheet</button>}
@@ -2166,10 +2178,12 @@ function Absence({ users, absences, setAbsences, currentUser, isManager, driveTo
       {/* Drive status */}
       {!driveToken && (
         <div style={{ background: 'rgba(245,158,11,0.1)', border: '1px solid rgba(245,158,11,0.3)', borderRadius: 8, padding: '10px 14px', marginBottom: 16, fontSize: 12, color: '#fcd34d' }}>
-          ⚠️ Google Drive not connected. Absence records are saved locally only. Manager (MBA47) must be connected to Drive to sync to the Google Sheet.
+          {isManager
+            ? '⚠️ Google Drive not connected. Absence records are saved locally only. Manager (MBA47) must be connected to Drive to sync to the Google Sheet.'
+            : '⚠️ Not connected to team storage. Absence records are saved on this device only until you reconnect.'}
         </div>
       )}
-      {sheetMsg && (
+      {isManager && sheetMsg && (
         <div style={{ background: sheetMsg.startsWith('✅') ? 'rgba(16,185,129,0.1)' : 'rgba(245,158,11,0.1)', border: `1px solid ${sheetMsg.startsWith('✅') ? 'rgba(16,185,129,0.3)' : 'rgba(245,158,11,0.3)'}`, borderRadius: 8, padding: '10px 14px', marginBottom: 16, fontSize: 12, color: sheetMsg.startsWith('✅') ? '#6ee7b7' : '#fcd34d', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <span>{sheetMsg}</span>
           <button onClick={() => setSheetMsg('')} style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', fontSize: 14 }}>✕</button>
@@ -2230,7 +2244,7 @@ function Absence({ users, absences, setAbsences, currentUser, isManager, driveTo
           <FormGroup label="Start Date"><input className="input" type="date" value={form.start} onChange={e => setForm({ ...form, start: e.target.value })} /></FormGroup>
           <FormGroup label="End Date (optional)"><input className="input" type="date" value={form.end} onChange={e => setForm({ ...form, end: e.target.value })} /></FormGroup>
           <FormGroup label="Notes"><textarea className="textarea" rows={3} value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} /></FormGroup>
-          {driveToken && <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 8 }}>📊 This will be automatically synced to the <strong>{ABSENCE_SHEET_NAME}</strong> Google Sheet.</div>}
+          {driveToken && isManager && <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 8 }}>📊 This will be automatically synced to the <strong>{ABSENCE_SHEET_NAME}</strong> Google Sheet.</div>}
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 12 }}>
             <button className="btn btn-secondary" onClick={() => setShowModal(false)}>Cancel</button>
             <button className="btn btn-primary" onClick={save}>{editId ? 'Update' : 'Log Absence'}</button>
@@ -2489,7 +2503,7 @@ function Overtime({ users, overtime: overtimeProp, setOvertime, currentUser, isM
 
   return (
     <div>
-      <PageHeader title="Overtime" sub="Submit and approve overtime hours — synced to Google Sheet and Payroll"
+      <PageHeader title="Overtime" sub={isManager ? 'Submit and approve overtime hours — synced to Google Sheet and Payroll' : 'Submit and approve overtime hours'}
         actions={<div style={{ display:'flex', gap:8 }}>
           {isManager && pending.length > 0 && <div style={{ background:'#ef4444', color:'#fff', borderRadius:12, padding:'4px 12px', fontSize:12, fontWeight:600, display:'flex', alignItems:'center' }}>⏳ {pending.length} pending</div>}
           {isManager && driveToken && <button className="btn btn-secondary btn-sm" onClick={loadFromSheet} disabled={sheetSyncing}>{sheetSyncing ? '⏳' : '📥'} Load from Sheet</button>}
@@ -2500,12 +2514,12 @@ function Overtime({ users, overtime: overtimeProp, setOvertime, currentUser, isM
       {/* Drive connection warning */}
       {!driveToken && (
         <Alert type="warning" style={{ marginBottom:12 }}>
-          ⚠️ Google Drive not connected. Overtime records are saved locally only. Connect Drive to sync to Google Sheet.
+          {isManager ? '⚠️ Google Drive not connected. Overtime records are saved locally only. Connect Drive to sync to Google Sheet.' : '⚠️ Not connected to team storage. Overtime records are saved on this device only until you reconnect.'}
         </Alert>
       )}
 
       {/* Sheet sync status */}
-      {sheetMsg && <Alert type={sheetMsg.startsWith('⚠') ? 'warning' : 'info'} style={{ marginBottom:12 }}>{sheetMsg}</Alert>}
+      {isManager && sheetMsg && <Alert type={sheetMsg.startsWith('⚠') ? 'warning' : 'info'} style={{ marginBottom:12 }}>{sheetMsg}</Alert>}
       {msg && <Alert type={msg.startsWith('⚠') ? 'warning' : 'info'} style={{ marginBottom:12 }}>{msg}</Alert>}
 
       {/* KPIs */}
@@ -4417,7 +4431,7 @@ function MyAccount({ currentUser, users, setUsers, driveToken, profilePics, setP
     const reg = updatePasswordInRegistry(currentUser, newPw);
     if (driveToken) await syncRegistryToDrive(driveToken, reg, users);
     setNewPw(''); setConfirmPw('');
-    setPwMsg('✅ Password updated and saved to Drive.');
+    setPwMsg('✅ Password updated and saved.');
     setTimeout(() => setPwMsg(''), 3000);
   };
 
@@ -4457,7 +4471,7 @@ function MyAccount({ currentUser, users, setUsers, driveToken, profilePics, setP
             {picUploading ? '⏳ Uploading…' : '📷 Change Profile Photo'}
             <input type="file" accept="image/*" style={{ display: 'none' }} onChange={e => handlePicUpload(e.target.files[0])} />
           </label>
-          {driveToken && <span style={{ fontSize: 11, color: 'var(--text-muted)', marginLeft: 8 }}>Saved to Google Drive</span>}
+          {driveToken && <span style={{ fontSize: 11, color: 'var(--text-muted)', marginLeft: 8 }}>Saved</span>}
         </div>
 
         <hr style={{ border: 'none', borderTop: '1px solid var(--border)', margin: '16px 0' }} />
@@ -4788,7 +4802,7 @@ export default function App() {
       // Load all Drive data through the shared loader
       await loadDriveData(token);
 
-      setLoadProgress(100); setLoadStatus('✅ All data loaded from Google Drive');
+      setLoadProgress(100); setLoadStatus('✅ All data loaded');
       setTimeout(() => { setLoadingAfterLogin(false); setLoadProgress(0); setLoadStatus(''); }, 1500);
 
       setSyncing(false);
@@ -5078,7 +5092,7 @@ export default function App() {
   };
 
   const syncAllToDrive = async () => {
-    if (!driveToken) { alert('Connect Google Drive first.'); return; }
+    if (!driveToken) { alert(isManager ? 'Connect Google Drive first.' : 'Not connected — click Reconnect first.'); return; }
     setManualSyncing(true); setSyncProgress(0);
     setSyncStatus(isManager ? 'Starting full sync…' : 'Syncing your data safely…');
 
@@ -5148,7 +5162,7 @@ export default function App() {
     setLoadStatus('Signing in…');
     try {
       await gapiLoad();
-      setLoadProgress(12); setLoadStatus('Connecting to Google Drive…');
+      setLoadProgress(12); setLoadStatus('Connecting to team storage…');
 
       // Try sessionStorage-cached token first (avoids popup when token is still valid)
       let token = null;
@@ -5164,7 +5178,7 @@ export default function App() {
         // The user will see the "Drive offline" indicator in the sidebar and can click
         // 📁 Reconnect to trigger the interactive Google popup at their own choice.
         // This guarantees the Google account chooser NEVER appears uninvited.
-        setLoadProgress(100); setLoadStatus('⚠️ Drive not connected — click Reconnect inside the app');
+        setLoadProgress(100); setLoadStatus('⚠️ Not connected — click Reconnect inside the app');
         await new Promise(r => setTimeout(r, 1000));
         setLoadingAfterLogin(false); setLoadProgress(0); setLoadStatus('');
         setLoggedIn(true);
@@ -5227,13 +5241,13 @@ export default function App() {
       } else {
         // No Drive token — still let user in but saves stay blocked.
         // User can manually click Connect inside the app.
-        setLoadProgress(100); setLoadStatus('⚠️ Drive not connected — connect manually inside the app');
+        setLoadProgress(100); setLoadStatus('⚠️ Not connected — connect manually inside the app');
         await new Promise(r => setTimeout(r, 1200));
       }
     } catch (e) {
       console.warn('Login Drive load failed:', e?.message || e);
       // DO NOT set driveDataLoaded.current = true — saves must stay blocked.
-      setLoadProgress(100); setLoadStatus('⚠️ Could not load Drive data — try reconnecting');
+      setLoadProgress(100); setLoadStatus('⚠️ Could not load team data — try reconnecting');
       await new Promise(r => setTimeout(r, 1200));
     }
     setLoadingAfterLogin(false);
@@ -5441,7 +5455,7 @@ export default function App() {
           justifyContent: 'center', zIndex: 9999, gap: 24
         }}>
           <div style={{ fontSize: 28, fontWeight: 700, color: '#fff', letterSpacing: '-0.5px' }}>
-            ☁️ Loading from Google Drive
+            ☁️ Loading team data
           </div>
           <div style={{ width: 360, background: 'rgba(255,255,255,0.1)', borderRadius: 12, overflow: 'hidden', height: 14 }}>
             <div style={{
@@ -5477,6 +5491,7 @@ export default function App() {
           syncErrors={syncErrors}
           onRetry={() => flushPendingSaves().catch(() => {})}
           onReconnect={connectDrive}
+          isManager={isManager}
         />
         <div style={{ display: 'flex', flexDirection: 'row', flex: 1, minHeight: 0, overflow: 'hidden' }}>
 
@@ -5581,7 +5596,7 @@ export default function App() {
                 <div style={{ width:6, height:6, borderRadius:'50%', background: driveToken ? '#22c55e' : '#f59e0b', flexShrink:0 }} />
                 {driveToken
                   ? (syncing ? 'Syncing…' : `Synced ${lastSync ? lastSync.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}) : ''}`)
-                  : connectingDrive ? 'Connecting…' : 'Drive offline'}
+                  : connectingDrive ? 'Connecting…' : (isManager ? 'Drive offline' : 'Offline')}
                 {driveToken && tdxState.threeDX.enabled && (
                   <span title={tdxState.threeDX.lastError || 'Saving to 3DEXPERIENCE'} style={{ marginLeft:'auto', color: tdxState.threeDX.lastError ? '#fca5a5' : '#93c5fd' }}>
                     3DX {tdxState.threeDX.lastError ? '✗' : '✓'}
@@ -5597,7 +5612,7 @@ export default function App() {
             {showTdx && <ThreeDXPanel driveToken={driveToken} isManager={isManager} onClose={() => setShowTdx(false)} />}
             {!driveToken && !connectingDrive && (
               <button style={{ width:'100%', marginBottom:4, fontSize:9, padding:'3px 0', background:'rgba(251,191,36,0.1)', border:'1px solid rgba(251,191,36,0.3)', borderRadius:5, color:'#fcd34d', cursor:'pointer' }} onClick={connectDrive}>
-                {sidebarOpen ? '📁 Reconnect Drive' : '📁'}
+                {sidebarOpen ? (isManager ? '📁 Reconnect Drive' : '🔄 Reconnect') : '📁'}
               </button>
             )}
             <div style={{ display:'flex', gap:4 }}>
@@ -5654,7 +5669,7 @@ export default function App() {
                 {new Date().toLocaleDateString('en-GB', { weekday:'short', day:'numeric', month:'short' })}
               </div>
               {driveToken && (
-                <button title="Refresh from Drive" className="btn btn-secondary btn-sm"
+                <button title="Refresh" className="btn btn-secondary btn-sm"
                   style={{ padding:'4px 9px', fontSize:11, gap:4 }}
                   onClick={async () => {
                     try {
@@ -5686,14 +5701,14 @@ export default function App() {
                     } catch(e) { console.warn('Refresh failed:', e); }
                     finally { setSyncing(false); }
                   }}
-                  title="Pull latest data from Drive">
+                  title="Pull latest data">
                   🔄
                 </button>
               )}
               {driveToken && (
                 <button className="btn btn-secondary btn-sm"
                   title={isManager
-                    ? 'Manager sync — saves all data to Drive (full)'
+                    ? 'Manager sync — saves all data (full)'
                     : 'Engineer sync — saves only your records (safe merge)'}
                   style={{ padding:'4px 9px', fontSize:11 }}
                   onClick={syncAllToDrive} disabled={manualSyncing}>
