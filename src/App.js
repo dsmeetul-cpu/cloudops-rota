@@ -5597,7 +5597,7 @@ export default function App() {
         <RotaPage users={users} rota={rota} setRota={setRota} holidays={holidays} upgrades={upgrades} swapRequests={swapRequests} setSwapRequests={setSwapRequests} toil={toil} isManager={isManager} UK_BANK_HOLIDAYS={UK_BANK_HOLIDAYS} generateRota={generateRota} generateICalFeed={generateICalFeed} downloadIcal={downloadIcal} onCallGapLog={onCallGapLog} setOnCallGapLog={setOnCallGapLog} /></>;
       case 'incidents':  return <Incidents {...props} timesheets={timesheets} setTimesheets={setTimesheets} UK_BANK_HOLIDAYS={UK_BANK_HOLIDAYS} addLog={addLog} initialFilter={incidentsPrefilter} onConsumeInitialFilter={() => setIncidentsPrefilter(null)} />;
       case 'timesheets': return <Timesheets {...props} />;
-      case 'timekeeping': return <TimeKeeping users={users} holidays={holidays} currentUser={currentUser} isManager={isManager} bankHolidays={UK_BANK_HOLIDAYS} timekeeping={timekeeping} setTimekeeping={setTimekeeping} driveToken={driveToken} rota={rota} />;
+      case 'timekeeping': return <TimeKeeping users={users} holidays={holidays} currentUser={currentUser} isManager={isManager} bankHolidays={UK_BANK_HOLIDAYS} toil={toil} timekeeping={timekeeping} setTimekeeping={setTimekeeping} driveToken={driveToken} rota={rota} />;
       case 'holidays':   return <Holidays {...props} />;
       case 'logs':       return <Logs isManager={isManager} driveToken={driveToken} users={users} currentUser={currentUser} />;
       case 'swaps':      return <ShiftSwaps {...props} driveToken={driveToken} />;
