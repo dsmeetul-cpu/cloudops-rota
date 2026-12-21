@@ -89,20 +89,27 @@ const FOLDER_ONLY_KEYS = new Set(['profilePics']);
 // it does NOT stop someone who digs the key out of the app's published code.
 // Set REACT_APP_PAYCONFIG_KEY at build time to use your own key (changing it later
 // makes the existing file unreadable — decrypt/re-save first).
-const ENCRYPTED_KEYS = new Set(['payconfig', 'toil']);
+const ENCRYPTED_KEYS = new Set(['payconfig', 'toil', 'timekeeping']);
 const ENC_PASS = (typeof process !== 'undefined' && process.env && process.env.REACT_APP_PAYCONFIG_KEY) || 'cloudops-rota|payconfig|v1|7f3c9a1e5b2d48c6';
 export const isEncryptedUnlocked = () => true;
 const isEnvelope = v => !!v && typeof v === 'object' && v.__enc === 1 && typeof v.data === 'string';
 const b64 = u8 => { let s = ''; u8.forEach(b => { s += String.fromCharCode(b); }); return btoa(s); };
 const unb64 = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
+const keyCache = new Map();                       // salt -> derived key (PBKDF2 is slow; do it once per salt)
+const SESSION_SALT = crypto.getRandomValues(new Uint8Array(16));
 async function deriveKey(pass, salt) {
+  const ck = b64(salt) + '|' + pass;
+  if (keyCache.has(ck)) return keyCache.get(ck);
+  const k = await deriveKeyRaw(pass, salt); keyCache.set(ck, k); return k;
+}
+async function deriveKeyRaw(pass, salt) {
   const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
   return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 250000, hash: 'SHA-256' }, base,
     { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
 async function encryptEnvelope(data, pass = ENC_PASS) {
   if (!pass) throw new Error('Pay Config is locked — unlock it in Storage Admin first.');
-  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const salt = SESSION_SALT, iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await deriveKey(pass, salt), new TextEncoder().encode(JSON.stringify(data)));
   return { __enc: 1, v: 1, note: 'Encrypted. Open in CloudOps Rota (Storage Admin) to read.', salt: b64(salt), iv: b64(iv), data: b64(new Uint8Array(ct)) };
 }
