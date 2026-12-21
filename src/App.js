@@ -269,7 +269,7 @@ async function uploadProfilePicture(driveToken, userId, file) {
       try {
         const pics = { ...getProfilePics(), [userId]: dataUri };
         setProfilePics(pics);
-        await driveWriteJson(driveToken, 'profile_pictures.json', pics);
+        await driveWrite(driveToken, 'profilePics', pics, { skipConflictCheck: true });   // 3D Drive folder only
         resolve(dataUri);
       } catch (_) { resolve(dataUri); }
     };
@@ -279,8 +279,11 @@ async function uploadProfilePicture(driveToken, userId, file) {
 
 async function loadProfilePictures(driveToken) {
   try {
-    const f = await driveFindFile(driveToken, 'profile_pictures.json');
-    if (f) { const p = await driveReadJson(driveToken, f.id); setProfilePics(p); return p; }
+    // Read from the local 3D Drive folder. If the folder has no copy yet, the storage
+    // layer seeds it once from the old Google file, then Google is no longer used.
+    await restoreThreeDXToken();   // make sure the local folder is open before reading
+    const p = await driveRead(driveToken, 'profilePics');
+    if (p && typeof p === 'object') { setProfilePics(p); return p; }
   } catch (_) {}
   return {};
 }
@@ -815,6 +818,63 @@ function ThreeDXPanel({ driveToken, onClose }) {
   );
 }
 
+// ── Rota: restore a previous version (manager only) ─────────────────────────
+// Counts how many values differ between two rota objects (for the "N changes" hint).
+function countRotaDiffs(a, b) {
+  if (a === b) return 0;
+  if (typeof a !== 'object' || typeof b !== 'object' || !a || !b) return 1;
+  let n = 0;
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  keys.forEach(k => { n += countRotaDiffs(a[k], b[k]); });
+  return n;
+}
+
+function RotaRestoreModal({ history, rota, onRestore, onSnapshot, onClose }) {
+  const [sel, setSel] = useState(null);
+  const fmt = iso => new Date(iso).toLocaleString('en-GB', { weekday:'short', day:'numeric', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
+  const rows = history.map(h => ({ ...h, diffs: countRotaDiffs(h.rota, rota) }));
+  const chosen = rows.find(r => r.id === sel);
+  return (
+    <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.6)', zIndex:9999, display:'flex', alignItems:'center', justifyContent:'center', padding:16 }} onClick={onClose}>
+      <div className="card" style={{ width:560, maxWidth:'100%', maxHeight:'85vh', display:'flex', flexDirection:'column', padding:20 }} onClick={e => e.stopPropagation()}>
+        <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:6 }}>
+          <div style={{ fontWeight:700, fontSize:15 }}>⏪ Restore a previous rota</div>
+          <button className="btn btn-secondary btn-sm" onClick={onClose}>✕</button>
+        </div>
+        <div style={{ fontSize:11.5, color:'var(--text-muted)', marginBottom:12 }}>
+          A version is stored automatically just before you start editing the rota. Restoring replaces the current rota for everyone; the current one is kept first, so you can undo a restore.
+        </div>
+        <div style={{ overflowY:'auto', flex:1, border:'1px solid var(--border)', borderRadius:8 }}>
+          {rows.length === 0 ? (
+            <div style={{ padding:24, textAlign:'center', color:'var(--text-muted)', fontSize:12.5 }}>
+              No earlier versions yet. One is saved automatically the next time you edit the rota, or press “Save restore point now”.
+            </div>
+          ) : rows.map(r => (
+            <div key={r.id} onClick={() => setSel(r.id)} style={{ display:'flex', justifyContent:'space-between', alignItems:'center', gap:10, padding:'10px 12px', cursor:'pointer', borderBottom:'1px solid var(--border)', background: sel === r.id ? 'rgba(99,102,241,0.18)' : 'transparent' }}>
+              <div>
+                <div style={{ fontSize:12.5, fontWeight:600 }}>{fmt(r.at)}</div>
+                <div style={{ fontSize:11, color:'var(--text-muted)' }}>{r.label}{r.by ? ` · ${r.by}` : ''}</div>
+              </div>
+              <div style={{ fontSize:11, fontFamily:'DM Mono, monospace', color: r.diffs ? '#fcd34d' : '#6ee7b7', whiteSpace:'nowrap' }}>
+                {r.diffs ? `${r.diffs} difference${r.diffs !== 1 ? 's' : ''} from now` : 'same as current'}
+              </div>
+            </div>
+          ))}
+        </div>
+        <div style={{ display:'flex', gap:8, justifyContent:'space-between', marginTop:14, flexWrap:'wrap' }}>
+          <button className="btn btn-secondary btn-sm" onClick={onSnapshot}>💾 Save restore point now</button>
+          <div style={{ display:'flex', gap:8 }}>
+            <button className="btn btn-secondary btn-sm" onClick={onClose}>Cancel</button>
+            <button className="btn btn-primary btn-sm" disabled={!chosen || chosen.diffs === 0} onClick={() => {
+              if (window.confirm(`Restore the rota from ${fmt(chosen.at)}?\n\nThis replaces the current rota for everyone. The current version is saved first so you can undo.`)) onRestore(chosen);
+            }}>Restore this version</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── Storage Admin (owner only) ──────────────────────────────────────────────
 // Everything about the Google Drive backup lives here and nowhere else.
 //  • Not in the navigation for anyone except MBA47.
@@ -910,9 +970,15 @@ function StorageAdminPage({ currentUser, driveToken }) {
         </div>
         {msg && <pre style={{ whiteSpace:'pre-wrap', fontFamily:'DM Mono, monospace', fontSize:11, marginTop:14, padding:10, borderRadius:8, background:'rgba(255,255,255,0.05)' }}>{msg}</pre>}
       </div>
+      <div className="card" style={{ padding: 18, maxWidth: 640, marginTop: 14 }}>
+        <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 4 }}>🔐 Pay Config encryption</div>
+        <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+          payconfig.json is stored as scrambled (AES-256) text in the 3D Drive folder and the Google backup. The app decrypts it automatically for everyone — no passphrase needed.
+        </div>
+      </div>
       <div className="card" style={{ padding: 18, maxWidth: 640, marginTop: 14, fontSize: 12, color: 'var(--text-secondary)' }}>
         <div style={{ fontWeight: 700, marginBottom: 6 }}>Still stored only on Google</div>
-        User logins and password registry · profile pictures · Absence and Overtime Google Sheets · activity logs.
+        User logins and password registry · Absence and Overtime Google Sheets · activity logs.
       </div>
     </div>
   );
@@ -4672,6 +4738,10 @@ export default function App() {
   const [secureLinks, setSecureLinks] = useState([]);
   const [permissions,    setPermissions]    = useState({});
   const [permTemplates,  setPermTemplates]  = useState({});
+  // Version history of the rota (manager-only): newest first, max 20, each
+  // { id, at, by, label, rota }. Powers the "Restore previous version" button.
+  const [rotaHistory,    setRotaHistory]    = useState([]);
+  const [showRotaRestore, setShowRotaRestore] = useState(false);
 
   const isManager = currentUser === 'MBA47';
 
@@ -4856,6 +4926,7 @@ export default function App() {
       if (data.whatsappChats != null) { const wc = data.whatsappChats; setWhatsappChats(wc?.chats ?? (Array.isArray(wc) ? wc : [])); }
       if (data.permissions     != null) setPermissions(data.permissions);
       if (data.permTemplates   != null) setPermTemplates(data.permTemplates);
+      if (Array.isArray(data.rotaHistory)) setRotaHistory(data.rotaHistory);
       setDriveReady(true);
       // ── CRITICAL FIX ──────────────────────────────────────────────────────
       // driveDataLoaded.current MUST be set before setDriveToken() fires.
@@ -4906,7 +4977,7 @@ export default function App() {
   };
 
   const SAVE_SCOPE = {
-    users:'manager', rota:'manager', payconfig:'manager',
+    users:'manager', rota:'manager', rotaHistory:'manager', payconfig:'manager',
     holidays:'shared', incidents:'shared', upgrades:'shared', wiki:'shared',
     glossary:'shared', contacts:'shared', swapRequests:'shared', absences:'shared',
     logbook:'shared', documents:'shared', whatsappChats:'shared',
@@ -5044,7 +5115,37 @@ export default function App() {
   useEffect(() => { save('wiki', wiki); },                 [wiki]);
   useEffect(() => { save('glossary', glossary); },         [glossary]);
   useEffect(() => { save('contacts', contacts); },         [contacts]);
+  // Pay Config is encrypted automatically by the storage layer (nothing to unlock).
   useEffect(() => { save('payconfig', payconfig); },       [payconfig]);
+  // ── Rota version history ──────────────────────────────────────────────────
+  // Each time the manager starts editing the rota, the version from BEFORE that
+  // editing burst is stored (a burst ends after 20s without changes). Remote
+  // updates and the first load are never stored as versions.
+  const rotaBaseline = useRef(null);
+  const rotaBurst    = useRef(null);
+  const rotaReadyAt  = useRef(0);
+  const pushRotaSnapshot = useCallback((snapRota, label) => {
+    if (!snapRota || JSON.stringify(snapRota).length < 20) return;       // never store an empty rota
+    setRotaHistory(h => {
+      const json = JSON.stringify(snapRota);
+      if (h.length && JSON.stringify(h[0].rota) === json) return h;       // identical to newest — skip
+      let next = [{ id: Date.now().toString(36), at: new Date().toISOString(), by: currentUser, label, rota: snapRota }, ...h].slice(0, 20);
+      while (next.length > 3 && JSON.stringify(next).length > 4000000) next = next.slice(0, -1);   // keep the file a sane size
+      return next;
+    });
+  }, [currentUser]);
+  useEffect(() => { rotaBaseline.current = null; rotaReadyAt.current = driveReady ? Date.now() : 0; }, [driveReady]);
+  useEffect(() => {
+    if (!isManager || !driveReady) return;
+    const remote = skipSaveOnce.current.rota && Date.now() - skipSaveOnce.current.rota < 5000;
+    if (rotaBaseline.current === null || remote || Date.now() - rotaReadyAt.current < 15000) { rotaBaseline.current = rota; return; }   // load / remote change → new starting point
+    if (rota === rotaBaseline.current) return;
+    if (!rotaBurst.current) pushRotaSnapshot(rotaBaseline.current, 'Before edit');
+    clearTimeout(rotaBurst.current);
+    rotaBurst.current = setTimeout(() => { rotaBurst.current = null; rotaBaseline.current = rota; }, 20000);
+  }, [rota]); // eslint-disable-line
+  useEffect(() => { if (isManager) save('rotaHistory', rotaHistory); }, [rotaHistory]); // eslint-disable-line
+
   useEffect(() => { save('rota', rota); },                 [rota]);
   useEffect(() => { save('swapRequests', swapRequests); }, [swapRequests]);
   useEffect(() => { save('toil', toil); },                 [toil]);
@@ -5316,6 +5417,7 @@ export default function App() {
         if (data.whatsappChats != null) { const wc = data.whatsappChats; setWhatsappChats(wc?.chats ?? (Array.isArray(wc) ? wc : [])); }
         if (data.permissions   != null) setPermissions(data.permissions);
         if (data.permTemplates != null) setPermTemplates(data.permTemplates);
+        if (Array.isArray(data.rotaHistory)) setRotaHistory(data.rotaHistory);
         setLastSync(new Date());
         // Mark data loaded BEFORE setting token so saves don't fire with stale state
         driveDataLoaded.current = true;
@@ -5475,7 +5577,24 @@ export default function App() {
       case 'oncall':     return <OnCall {...props} />;
       case 'myshift':    return <MyShift {...props} />;
       case 'calendar':   return <CalendarPage users={users} rota={rota} holidays={holidays} upgrades={upgrades} absences={absences} incidents={incidents} UK_BANK_HOLIDAYS={UK_BANK_HOLIDAYS} currentUser={currentUser} isManager={isManager} calendarEvents={calendarEvents} setCalendarEvents={setCalendarEvents} userCalendars={userCalendars} setUserCalendars={setUserCalendars} />;
-      case 'rota':       return <RotaPage users={users} rota={rota} setRota={setRota} holidays={holidays} upgrades={upgrades} swapRequests={swapRequests} setSwapRequests={setSwapRequests} toil={toil} isManager={isManager} UK_BANK_HOLIDAYS={UK_BANK_HOLIDAYS} generateRota={generateRota} generateICalFeed={generateICalFeed} downloadIcal={downloadIcal} onCallGapLog={onCallGapLog} setOnCallGapLog={setOnCallGapLog} />;
+      case 'rota':       return <>
+        {isManager && (
+          <div style={{ display:'flex', justifyContent:'flex-end', marginBottom:8 }}>
+            <button className="btn btn-secondary btn-sm" onClick={() => setShowRotaRestore(true)} title="Restore the rota to an earlier version (manager only)">⏪ Restore previous version</button>
+          </div>
+        )}
+        {isManager && showRotaRestore && (
+          <RotaRestoreModal history={rotaHistory} rota={rota}
+            onClose={() => setShowRotaRestore(false)}
+            onSnapshot={() => { pushRotaSnapshot(rota, 'Restore point (manual)'); }}
+            onRestore={(entry) => {
+              pushRotaSnapshot(rota, 'Before restore');
+              setRota(sanitiseRota(entry.rota));
+              rotaBaseline.current = null;
+              setShowRotaRestore(false);
+            }} />
+        )}
+        <RotaPage users={users} rota={rota} setRota={setRota} holidays={holidays} upgrades={upgrades} swapRequests={swapRequests} setSwapRequests={setSwapRequests} toil={toil} isManager={isManager} UK_BANK_HOLIDAYS={UK_BANK_HOLIDAYS} generateRota={generateRota} generateICalFeed={generateICalFeed} downloadIcal={downloadIcal} onCallGapLog={onCallGapLog} setOnCallGapLog={setOnCallGapLog} /></>;
       case 'incidents':  return <Incidents {...props} timesheets={timesheets} setTimesheets={setTimesheets} UK_BANK_HOLIDAYS={UK_BANK_HOLIDAYS} addLog={addLog} initialFilter={incidentsPrefilter} onConsumeInitialFilter={() => setIncidentsPrefilter(null)} />;
       case 'timesheets': return <Timesheets {...props} />;
       case 'timekeeping': return <TimeKeeping users={users} holidays={holidays} currentUser={currentUser} isManager={isManager} bankHolidays={UK_BANK_HOLIDAYS} timekeeping={timekeeping} setTimekeeping={setTimekeeping} driveToken={driveToken} rota={rota} />;
@@ -5783,6 +5902,7 @@ export default function App() {
                       if (has(data.whatsappChats)) { const wc = data.whatsappChats; setWhatsappChats(wc?.chats ?? (Array.isArray(wc) ? wc : [])); }
                       if (has(data.permissions))   setPermissions(data.permissions);
                       if (has(data.permTemplates)) setPermTemplates(data.permTemplates);
+                      if (Array.isArray(data.rotaHistory)) setRotaHistory(data.rotaHistory);
                       setLastSync(new Date());
                     } catch(e) { console.warn('Refresh failed:', e); }
                     finally { setSyncing(false); }
