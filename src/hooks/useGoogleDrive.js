@@ -89,7 +89,7 @@ const FOLDER_ONLY_KEYS = new Set(['profilePics']);
 // it does NOT stop someone who digs the key out of the app's published code.
 // Set REACT_APP_PAYCONFIG_KEY at build time to use your own key (changing it later
 // makes the existing file unreadable — decrypt/re-save first).
-const ENCRYPTED_KEYS = new Set(['payconfig']);
+const ENCRYPTED_KEYS = new Set(['payconfig', 'toil']);
 const ENC_PASS = (typeof process !== 'undefined' && process.env && process.env.REACT_APP_PAYCONFIG_KEY) || 'cloudops-rota|payconfig|v1|7f3c9a1e5b2d48c6';
 export const isEncryptedUnlocked = () => true;
 const isEnvelope = v => !!v && typeof v === 'object' && v.__enc === 1 && typeof v.data === 'string';
