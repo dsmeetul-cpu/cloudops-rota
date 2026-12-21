@@ -990,27 +990,69 @@ function RotaContent({
   const inactiveUsers = users.filter(u => isEmployed(u, rangeEndStr) && !activeUsers.includes(u));
   const visibleUsers  = showInactive ? [...activeUsers, ...inactiveUsers] : activeUsers;
 
-  const generate = () => {
-    if (!isManager) return;
-    const onCallUsers = users.filter(u => isOnCallActive(u, startDate));
-    const generated = sanitiseRota(generateRota(onCallUsers, startDate, weeks));
-    setRota(prev => {
-      const merged = { ...prev };
-      users.forEach(u => {
-        if (!isOnCallActive(u, startDate)) {
-          merged[u.id] = {};
-          Object.entries(prev[u.id] || {}).forEach(([date, shift]) => { if (isLocked(u.id, date)) merged[u.id][date] = shift; });
-          return;
-        }
-        const existing = prev[u.id] || {};
-        const genDates = generated[u.id] || {};
-        merged[u.id] = { ...genDates };
-        Object.entries(existing).forEach(([date, shift]) => { if (shift && shift !== 'off') merged[u.id][date] = shift; });
-      });
-      return merged;
+  // ── Generate from a specific date ────────────────────────────────────────
+  // Works on [startDate, startDate + weeks) only — anything before or after is
+  // never touched. Manual entries (any non-Off shift already on the rota) and
+  // locked cells are kept. Approved holiday / TOIL days are skipped (no shift
+  // is written), and Daily shifts are not written on UK bank holidays. Every
+  // cell stays editable afterwards. `overwrite` (Force Regenerate) replaces
+  // unlocked shifts inside the window as well.
+  const [genReport, setGenReport] = useState(null);
+
+  const leaveReason = (userId, ds) => {
+    const hol = (holidays || []).find(h => {
+      if (h.userId !== userId || h.status !== 'approved') return false;
+      const s = h.start || h.startDate, e = h.end || h.endDate || s;
+      return s && ds >= s && ds <= e;
     });
+    if (hol) return 'holiday';
+    const t = (toil || []).find(x => {
+      if (x.userId !== userId || x.type !== 'Used' || x.status !== 'approved') return false;
+      const s = x.date || x.startDate, e = x.endDate || s;
+      return s && ds >= s && ds <= e;
+    });
+    return t ? 'toil' : null;
+  };
+
+  const runGenerate = (overwrite) => {
+    if (!isManager || !canEdit) return;
+    const from = startDate;
+    const toD = new Date(from + 'T12:00:00'); toD.setDate(toD.getDate() + weeks * 7);
+    const to = toD.toISOString().slice(0, 10);
+    const bankDates = new Set((UK_BANK_HOLIDAYS || []).map(b => b.date));
+    const onCallUsers = users.filter(u => isOnCallActive(u, from));
+    const fresh = sanitiseRota(generateRota(onCallUsers, from, weeks));
+    const rep = { from, to, added: 0, kept: 0, holiday: 0, toil: 0, bank: 0, conflicts: 0, skipped: [] };
+    const next = {};
+    users.forEach(u => {
+      const cur = { ...(rota[u.id] || {}) };
+      // Existing manual entries sitting on leave days (kept, but flagged)
+      Object.entries(cur).forEach(([ds, sh]) => {
+        if (ds >= from && ds < to && sh && sh !== 'off' && leaveReason(u.id, ds)) rep.conflicts++;
+      });
+      if (overwrite) {
+        Object.keys(cur).forEach(ds => { if (ds >= from && ds < to && !isLocked(u.id, ds)) delete cur[ds]; });
+      }
+      Object.entries(fresh[u.id] || {}).forEach(([ds, shift]) => {
+        if (ds < from || ds >= to) return;
+        if (!isOnCallActive(u, ds)) return;
+        const existing = cur[ds];
+        if (isLocked(u.id, ds) || (existing && existing !== 'off')) { rep.kept++; return; }
+        if (!shift || shift === 'off') return;
+        const why = leaveReason(u.id, ds);
+        if (why) { rep[why]++; rep.skipped.push({ userId: u.id, date: ds, shift, why }); return; }
+        if (shift === 'daily' && bankDates.has(ds)) { rep.bank++; return; }
+        cur[ds] = shift;
+        rep.added++;
+      });
+      next[u.id] = cur;
+    });
+    setRota(next);
+    setGenReport(rep);
     setGenerated(true);
   };
+
+  const generate = () => runGenerate(false);
 
   const setCell = useCallback((userId, date, shift) => {
     if (!canEdit) return;
@@ -1345,7 +1387,7 @@ function RotaContent({
           {managerUnlocked && (
             <div style={{ display:'flex', gap:10, flexWrap:'wrap', alignItems:'flex-end' }}>
               <div>
-                <div style={{ fontSize:10, color:'#475569', marginBottom:4, fontWeight:600, letterSpacing:'0.05em', textTransform:'uppercase' }}>Start Date</div>
+                <div style={{ fontSize:10, color:'#475569', marginBottom:4, fontWeight:600, letterSpacing:'0.05em', textTransform:'uppercase' }}>Generate from</div>
                 <input className="input" type="date" value={startDate} onChange={e=>setStartDate(e.target.value)} style={{ width:164 }} />
               </div>
 
@@ -1354,31 +1396,18 @@ function RotaContent({
               {/* Generate */}
               <div style={{ display:'flex', flexDirection:'column', gap:3, alignSelf:'flex-end' }}>
                 <button className="btn btn-primary btn-sm" onClick={generate} disabled={!canEdit} style={{ opacity:canEdit?1:0.4, fontSize:12, padding:'7px 14px' }}>
-                  🔄 Generate Rota
+                  🔄 Generate from {startDate.split('-').reverse().join('/')}
                 </button>
-                <div style={{ fontSize:9, color:'rgba(255,255,255,0.2)', textAlign:'center' }}>Keeps manual entries</div>
+                <div style={{ fontSize:9, color:'rgba(255,255,255,0.2)', textAlign:'center' }}>Keeps manual entries · skips holiday/TOIL</div>
               </div>
 
               {/* Force Regenerate */}
               <div style={{ display:'flex', flexDirection:'column', gap:3, alignSelf:'flex-end' }}>
                 <button className="btn btn-secondary btn-sm" disabled={!canEdit} style={{ opacity:canEdit?1:0.4, fontSize:12, padding:'7px 14px' }} onClick={() => {
                   if (!canEdit) return;
-                  if (window.confirm('⚠️ Regenerate from scratch? Locked cells preserved.')) {
-                    const onCallUsers = users.filter(u => isOnCallActive(u, startDate));
-                    const fresh = sanitiseRota(generateRota(onCallUsers, startDate, weeks));
-                    setRota(prev => {
-                      const merged = {};
-                      users.forEach(u => {
-                        merged[u.id] = {};
-                        if (isOnCallActive(u, startDate)) Object.assign(merged[u.id], fresh[u.id]||{});
-                        Object.entries(prev[u.id]||{}).forEach(([date,shift]) => { if (isLocked(u.id,date)) merged[u.id][date]=shift; });
-                      });
-                      return merged;
-                    });
-                    setGenerated(true);
-                  }
+                  if (window.confirm(`⚠️ Replace all unlocked shifts from ${startDate} for ${weeks} weeks? Shifts before that date are not touched.`)) runGenerate(true);
                 }}>↺ Force Regenerate</button>
-                <div style={{ fontSize:9, color:'rgba(239,68,68,0.4)', textAlign:'center' }}>Overwrites all shifts</div>
+                <div style={{ fontSize:9, color:'rgba(239,68,68,0.4)', textAlign:'center' }}>Overwrites from start date only</div>
               </div>
 
               <div style={{ width:1, height:36, background:'rgba(255,255,255,0.07)', alignSelf:'flex-end', marginBottom:1 }} />
@@ -1414,6 +1443,28 @@ function RotaContent({
                 </button>
               )}
             </div>
+          )}
+        </div>
+      )}
+
+      {/* ── Generate report ─────────────────────────────────────────────── */}
+      {genReport && isManager && (
+        <div style={{ background:'rgba(34,197,94,0.07)', border:'1px solid rgba(34,197,94,0.28)', borderRadius:10, padding:'11px 16px', marginBottom:14, fontSize:12, color:'#94a3b8' }}>
+          <div style={{ display:'flex', justifyContent:'space-between', gap:10 }}>
+            <strong style={{ color:'#4ade80' }}>Generated {genReport.from} → {genReport.to}</strong>
+            <button onClick={() => setGenReport(null)} style={{ background:'none', border:'none', color:'#64748b', cursor:'pointer' }}>✕</button>
+          </div>
+          <div style={{ marginTop:4 }}>
+            {genReport.added} shifts added · {genReport.kept} existing/locked kept · {genReport.holiday} skipped (holiday) · {genReport.toil} skipped (TOIL)
+            {genReport.bank > 0 && ` · ${genReport.bank} daily shifts skipped (bank holiday)`}
+          </div>
+          {(genReport.holiday + genReport.toil > 0) && (
+            <div style={{ marginTop:4, color:'#f59e0b' }}>
+              Cover may be needed: {genReport.skipped.slice(0, 8).map(c => `${users.find(u=>u.id===c.userId)?.name||c.userId} ${c.date} (${c.shift}, ${c.why})`).join(' · ')}{genReport.skipped.length > 8 ? ` · +${genReport.skipped.length - 8} more` : ''}
+            </div>
+          )}
+          {genReport.conflicts > 0 && (
+            <div style={{ marginTop:4, color:'#f59e0b' }}>{genReport.conflicts} manual shift(s) fall on approved holiday/TOIL days — kept; use 🔍 Conflicts to review.</div>
           )}
         </div>
       )}
