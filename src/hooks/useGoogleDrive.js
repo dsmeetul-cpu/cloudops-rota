@@ -1,3 +1,23 @@
+// src/hooks/useGoogleDrive.js
+// Google Drive API integration - stores all data as JSON files in Drive
+
+// ── OAuth scope ───────────────────────────────────────────────────────────
+// This USED to be 'drive.file', which only grants access to files the
+// current Google account created (or explicitly opened via a Picker) —
+// NOT files merely shared with them through Drive's normal Share dialog.
+// Since the "CloudOps-Rota" folder was created under one person's account
+// (whoever ran the app first), every other user got 403s on every file they
+// didn't personally create, even after the folder was shared with them.
+//
+// Full 'drive' scope respects real Drive sharing/ACLs instead, so once the
+// folder is actually shared (Editor) with each person's Google account,
+// they can read/write it like any other shared Drive file.
+//
+// This is a "restricted" scope, so Google will show an "unverified app"
+// warning to anyone who isn't listed as a Test user in the Cloud Console's
+// OAuth consent screen (Audience tab) — add every engineer's email there.
+// Test users can click through the warning; verification isn't required
+// until this needs to scale past ~100 users.
 const SCOPES = 'https://www.googleapis.com/auth/drive';
 const FOLDER_NAME = 'CloudOps-Rota';
 const FILES = {
@@ -506,15 +526,19 @@ async function googleLoadAll(token, defaults) {
 // ═══════════════════════════════════════════════════════════════════════════
 
 // ── Storage mode ───────────────────────────────────────────────────────────
-//  'folder' (default): the synced 3D Drive folder is the MAIN store. Reads come
+//  'lite' (default): like 'folder', plus a cheap freshness check — one small
+//     request asks Google only for each file's last-changed time. The full Google
+//     copy is downloaded ONLY if it is newer than the folder's (i.e. the sync
+//     client is behind). Protects against stale-copy overwrites at almost no cost.
+//  'folder': the synced 3D Drive folder is the MAIN store. Reads come
 //     from it; Google Drive is written in the background as a backup and is only
 //     READ for files the folder doesn't have (and for logins).
 //  'newest': extra-safe — every read also checks the Google backup and uses the
 //     newer copy. Slower, but protects against the sync client being behind.
-let STORAGE_MODE = 'folder';
-try { STORAGE_MODE = localStorage.getItem('cr_storage_mode') === 'newest' ? 'newest' : 'folder'; } catch (_) {}
+let STORAGE_MODE = 'lite';
+try { const m = localStorage.getItem('cr_storage_mode'); STORAGE_MODE = (m === 'newest' || m === 'folder') ? m : 'lite'; } catch (_) {}
 export const getStorageMode = () => STORAGE_MODE;
-export function setStorageMode(m) { STORAGE_MODE = m === 'newest' ? 'newest' : 'folder'; try { localStorage.setItem('cr_storage_mode', STORAGE_MODE); } catch (_) {} emitStatus(); }
+export function setStorageMode(m) { STORAGE_MODE = (m === 'newest' || m === 'folder') ? m : 'lite'; try { localStorage.setItem('cr_storage_mode', STORAGE_MODE); } catch (_) {} emitStatus(); }
 
 // Keys that never leave Google Drive (user logins / accounts).
 const GOOGLE_ONLY_KEYS = new Set(['users']);
@@ -776,11 +800,25 @@ export async function driveWrite(token, key, data, opts = {}) {
   const gRes = await backup;
   noteOwnWrite(key);
   if (primaryErr) {
-    // Folder failed. If the backup took it the data is safe, but tell the person.
-    throw new Error(`Could not save to the 3D Drive folder (${primaryErr.message}). ${gRes ? 'A backup copy was saved.' : 'Nothing was saved.'}`);
+    // Folder failed. (Whether the hidden backup took it is only logged to the console.)
+    console.warn('Primary save failed; backup', gRes ? 'saved' : 'also failed'); throw new Error(`Could not save to the 3D Drive folder (${primaryErr.message}). Check the folder connection.`);
   }
   return gRes || {};
 }
+
+// Google last-changed times for all files — ONE small request, cached for a few
+// seconds, and it never touches fileMeta (the conflict baseline).
+const SKEW_MS = 2000;   // ignore sub-2s differences (clock skew between machines)
+let gMetaCache = { at: 0, times: null };
+async function googleFreshness(token) {
+  if (gMetaCache.times && Date.now() - gMetaCache.at < 3000) return gMetaCache.times;
+  try {
+    const raw = await googleListMeta(token);
+    const times = {}; Object.keys(raw).forEach(k => { times[k] = Date.parse(raw[k]) || 0; });
+    gMetaCache = { at: Date.now(), times }; return times;
+  } catch (_) { return {}; }                           // can't reach Google → trust the folder
+}
+const googleIsNewer = (times, key) => !!times[key] && times[key] > tdxTime(key) + SKEW_MS;
 
 const tdxTime = (key) => Number(tdxMeta[key]?.modifiedTime) || Date.parse(tdxMeta[key]?.modifiedTime) || 0;
 const googleTime = (key) => Date.parse(fileMeta[key]?.modifiedTime || '') || 0;
@@ -791,11 +829,18 @@ const googleTime = (key) => Date.parse(fileMeta[key]?.modifiedTime || '') || 0;
 // and written back over newer data. If one side is behind it is brought up to date.
 export async function driveRead(token, key) {
   if (!usesTdx(key)) return googleRead(token, key);
-  if (STORAGE_MODE === 'folder') {
-    // Main store first; Google is only consulted if the folder has no usable copy.
+  if (STORAGE_MODE !== 'newest') {
+    // Main store first; Google is only consulted if the folder has no usable copy —
+    // or (lite mode) if Google's copy is clearly newer than the folder's.
     try {
       const l = await tdxReadRaw(key, false);
-      if (l !== null && l !== undefined) return l;
+      if (l !== null && l !== undefined) {
+        if (STORAGE_MODE === 'lite' && googleIsNewer(await googleFreshness(token), key)) {
+          const g = await googleRead(token, key);
+          if (g !== null) { tdxWrite(key, JSON.stringify(g, null, 2), 'application/json').catch(() => {}); return g; }
+        }
+        return l;
+      }
     } catch (e) { status.threeDX.lastError = e.message; emitStatus(); }
     const g = await googleRead(token, key);
     if (g !== null) tdxWrite(key, JSON.stringify(g, null, 2), 'application/json').catch(() => {});   // seed the folder
@@ -823,7 +868,7 @@ export async function driveWriteBinary(token, key, arrayBuffer, opts = {}) {
   try { await tdxWrite(key, arrayBuffer, mime); } catch (e) { primaryErr = e; }
   const gRes = await backup;
   noteOwnWrite(key);
-  if (primaryErr) throw new Error(`Could not save to the 3D Drive folder (${primaryErr.message}). ${gRes ? 'A backup copy was saved.' : 'Nothing was saved.'}`);
+  if (primaryErr) console.warn('Primary save failed; backup', gRes ? 'saved' : 'also failed'); throw new Error(`Could not save to the 3D Drive folder (${primaryErr.message}). Check the folder connection.`);
   return gRes || {};
 }
 
@@ -877,7 +922,12 @@ export async function loadAllFromDrive(token, defaults) {
       catch (e) { status.threeDX.lastError = `${FILES[key]}: ${e.message}`; emitStatus(); }
     }));
   }
-  // Google only for: logins, and anything the folder doesn't have a usable copy of.
+  // lite mode: drop folder copies that Google has a clearly NEWER version of.
+  if (STORAGE_MODE === 'lite' && haveList) {
+    const times = await googleFreshness(token);
+    Object.keys(fromFolder).forEach(k => { if (googleIsNewer(times, k)) delete fromFolder[k]; });
+  }
+  // Google only for: logins, and anything the folder doesn't have a usable (current) copy of.
   const need = keys.filter(k => k !== 'oncallPlanning' && (GOOGLE_ONLY_KEYS.has(k) || !(k in fromFolder)));
   const fromGoogle = await googleFetchKeys(token, need);
   keys.forEach(k => {
