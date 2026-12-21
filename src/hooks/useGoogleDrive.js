@@ -72,7 +72,52 @@ const FILES = {
   // and the formal-email record (sent confirmations). Kept separate from
   // timekeeping.json so it can never overwrite check-in data.
   timeissues:   'timeissues.json',
+  // Rota version history (manager-only snapshots for "Restore previous version").
+  rotaHistory:  'rotaHistory.json',
+  // Profile photos (base64, keyed by user id). FOLDER-ONLY: once a 3D Drive folder
+  // is connected this file is read/written in the folder and no longer saved to
+  // Google. (Same filename as the old Google copy, so it is seeded from it once.)
+  profilePics:  'profile_pictures.json',
 };
+const FOLDER_ONLY_KEYS = new Set(['profilePics']);
+
+// ── Encrypted files (Pay Config) ────────────────────────────────────────────
+// Stored in the folder (and the Google backup) as an AES-256-GCM envelope, so
+// opening the file in 3D Drive / Explorer shows only scrambled text. The key is
+// derived (PBKDF2) from a key built into the app, so everyone's app decrypts it
+// automatically. This stops anyone reading the file in 3D Drive / Google Drive;
+// it does NOT stop someone who digs the key out of the app's published code.
+// Set REACT_APP_PAYCONFIG_KEY at build time to use your own key (changing it later
+// makes the existing file unreadable — decrypt/re-save first).
+const ENCRYPTED_KEYS = new Set(['payconfig']);
+const ENC_PASS = (typeof process !== 'undefined' && process.env && process.env.REACT_APP_PAYCONFIG_KEY) || 'cloudops-rota|payconfig|v1|7f3c9a1e5b2d48c6';
+export const isEncryptedUnlocked = () => true;
+const isEnvelope = v => !!v && typeof v === 'object' && v.__enc === 1 && typeof v.data === 'string';
+const b64 = u8 => { let s = ''; u8.forEach(b => { s += String.fromCharCode(b); }); return btoa(s); };
+const unb64 = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
+async function deriveKey(pass, salt) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 250000, hash: 'SHA-256' }, base,
+    { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function encryptEnvelope(data, pass = ENC_PASS) {
+  if (!pass) throw new Error('Pay Config is locked — unlock it in Storage Admin first.');
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await deriveKey(pass, salt), new TextEncoder().encode(JSON.stringify(data)));
+  return { __enc: 1, v: 1, note: 'Encrypted. Open in CloudOps Rota (Storage Admin) to read.', salt: b64(salt), iv: b64(iv), data: b64(new Uint8Array(ct)) };
+}
+async function decryptEnvelope(env, pass = ENC_PASS) {
+  try {
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(env.iv) }, await deriveKey(pass, unb64(env.salt)), unb64(env.data));
+    return JSON.parse(new TextDecoder().decode(pt));
+  } catch (_) { throw new Error('Wrong passphrase (or the file is damaged).'); }
+}
+// Plain data passes straight through; an envelope is decrypted, or hidden (null) while locked.
+async function decodeIfEnc(key, val) {
+  if (!ENCRYPTED_KEYS.has(key) || val == null || !isEnvelope(val)) return val;
+  if (!ENC_PASS) return null;
+  return decryptEnvelope(val);
+}
 
 let folderId = null;
 let fileIds = {};
@@ -788,8 +833,14 @@ async function googleTracked(fn) {
 // ═══ Public API (same names/signatures App.js already uses) ═════════════════
 
 export async function driveWrite(token, key, data, opts = {}) {
+  if (ENCRYPTED_KEYS.has(key)) data = await encryptEnvelope(data);   // throws while locked — never writes plain text
   if (!usesTdx(key)) { const r = await googleTracked(() => googleWrite(token, key, data, opts)); noteOwnWrite(key); return r; }
   const body = JSON.stringify(data, null, 2);
+  if (FOLDER_ONLY_KEYS.has(key)) {            // no Google copy at all
+    try { await tdxWrite(key, body, 'application/json'); }
+    catch (e) { throw new Error(`Could not save to the 3D Drive folder (${e.message}). Check the folder connection.`); }
+    noteOwnWrite(key); return {};
+  }
   // FOLDER IS THE MAIN STORE. The save counts as done when the folder write succeeds.
   // The Google copy is a background backup: it runs in parallel, is never allowed to
   // fail the save, and skips conflict checks (everyone's backup writes the same file;
@@ -827,7 +878,8 @@ const googleTime = (key) => Date.parse(fileMeta[key]?.modifiedTime || '') || 0;
 // The folder can lag behind (the sync client may not have delivered someone's
 // latest save yet); reading only the folder would let a stale copy be merged
 // and written back over newer data. If one side is behind it is brought up to date.
-export async function driveRead(token, key) {
+export async function driveRead(token, key) { return decodeIfEnc(key, await driveReadRaw(token, key)); }
+async function driveReadRaw(token, key) {
   if (!usesTdx(key)) return googleRead(token, key);
   if (STORAGE_MODE !== 'newest') {
     // Main store first; Google is only consulted if the folder has no usable copy —
@@ -835,7 +887,7 @@ export async function driveRead(token, key) {
     try {
       const l = await tdxReadRaw(key, false);
       if (l !== null && l !== undefined) {
-        if (STORAGE_MODE === 'lite' && googleIsNewer(await googleFreshness(token), key)) {
+        if (STORAGE_MODE === 'lite' && !FOLDER_ONLY_KEYS.has(key) && googleIsNewer(await googleFreshness(token), key)) {
           const g = await googleRead(token, key);
           if (g !== null) { tdxWrite(key, JSON.stringify(g, null, 2), 'application/json').catch(() => {}); return g; }
         }
@@ -847,6 +899,7 @@ export async function driveRead(token, key) {
     return g;
   }
   // 'newest' mode — compare both, take the newer, bring the older one up to date.
+  if (FOLDER_ONLY_KEYS.has(key)) { try { const l = await tdxReadRaw(key, false); if (l != null) return l; } catch (_) {} }
   const g = await googleRead(token, key);
   try {
     const l = await tdxReadRaw(key, false);
@@ -906,6 +959,18 @@ async function googleFetchKeys(token, keys) {
 }
 
 export async function loadAllFromDrive(token, defaults) {
+  const r = await loadAllRaw(token, defaults);
+  for (const k of ENCRYPTED_KEYS) {
+    try {
+      const wasPlain = r[k] != null && !isEnvelope(r[k]) && typeof r[k] === 'object';
+      const v = await decodeIfEnc(k, r[k]); r[k] = (v == null || isEnvelope(v)) ? (defaults[k] ?? null) : v;
+      if (wasPlain && tdxEnabled()) driveWrite(token, k, r[k], { skipConflictCheck: true }).catch(() => {});   // one-off: encrypt the old plain-text file
+    }
+    catch (_) { r[k] = defaults[k] ?? null; }
+  }
+  return r;
+}
+async function loadAllRaw(token, defaults) {
   if (!tdxEnabled() || STORAGE_MODE === 'newest') return loadCompare(token, defaults);
 
   // ── Folder is the main store ──
@@ -925,7 +990,7 @@ export async function loadAllFromDrive(token, defaults) {
   // lite mode: drop folder copies that Google has a clearly NEWER version of.
   if (STORAGE_MODE === 'lite' && haveList) {
     const times = await googleFreshness(token);
-    Object.keys(fromFolder).forEach(k => { if (googleIsNewer(times, k)) delete fromFolder[k]; });
+    Object.keys(fromFolder).forEach(k => { if (!FOLDER_ONLY_KEYS.has(k) && googleIsNewer(times, k)) delete fromFolder[k]; });
   }
   // Google only for: logins, and anything the folder doesn't have a usable (current) copy of.
   const need = keys.filter(k => k !== 'oncallPlanning' && (GOOGLE_ONLY_KEYS.has(k) || !(k in fromFolder)));
@@ -976,9 +1041,12 @@ export async function migrateGoogleToThreeDX(token, onProgress) {
         if (!buf) report.skipped.push(key);
         else { await tdxWrite(key, buf, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); report.copied.push(key); }
       } else {
-        const d = await googleRead(token, key);
+        let d = await googleRead(token, key);
         if (d === null) report.skipped.push(key);
-        else { await tdxWrite(key, JSON.stringify(d, null, 2), 'application/json'); report.copied.push(key); }
+        else {
+          if (ENCRYPTED_KEYS.has(key) && !isEnvelope(d)) d = await encryptEnvelope(d);   // never copy plain text across
+          await tdxWrite(key, JSON.stringify(d, null, 2), 'application/json'); report.copied.push(key);
+        }
       }
     } catch (e) { report.failed.push({ key, error: e.message }); }
     onProgress?.(++done, keys.length, key);
