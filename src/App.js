@@ -723,24 +723,24 @@ async function restoreThreeDXToken() {
 }
 
 // Choose the folder that the 3D Drive sync client keeps in step with 3DEXPERIENCE.
-// Everyone can connect their own copy; copying Google → folder is manager-only.
-function ThreeDXPanel({ driveToken, isManager, onClose }) {
+// Everyone can connect their own copy. Nothing in here mentions or controls the
+// Google backup — that lives on the owner-only Storage Admin page.
+function ThreeDXPanel({ driveToken, onClose }) {
   const [st, setSt]       = useState(getSyncStatus());
   const [msg, setMsg]     = useState('');
   const [busy, setBusy]   = useState(false);
   useEffect(() => onSyncStatus(setSt), []);
   const ago = t => t ? new Date(t).toLocaleTimeString('en-GB') : '—';
   const choose = async () => {
-    try { const n = await pickSyncFolder(); setMsg(`✓ Connected to folder “${n}”. Press “Copy Google → folder” to fill it with the current data.`); }
+    try { const n = await pickSyncFolder(); setMsg(`✓ Connected to folder “${n}”.`); }
     catch (e) { if (e?.name !== 'AbortError') setMsg('Could not open folder: ' + e.message); }
   };
   const [echoOn, setEchoOn] = useState(echoResponderOn());
-  const [safeMode, setSafeMode] = useState(getStorageMode() === 'newest');
   const fileTest = async () => {
     setBusy(true); setMsg('Running file test…');
     const fmt = rows => rows.map(r => `${r.ok ? '✓' : '✗'} ${r.target.padEnd(7)} ${r.step.padEnd(18)} ${String(r.ms).padStart(5)} ms${r.ok ? '' : '   ← ' + r.detail}`).join('\n');
     try {
-      const rows = await runFileLifecycleTest(driveToken, (_row, all) => setMsg('Running…\n' + fmt(all)), { folderOnly: !isManager });
+      const rows = await runFileLifecycleTest(driveToken, (_row, all) => setMsg('Running…\n' + fmt(all)), { folderOnly: true });
       const bad = rows.filter(r => !r.ok).length;
       setMsg(`${bad ? `✗ ${bad} step(s) failed` : '✓ All steps passed'}  (test file created and deleted — real data untouched)\n\n${fmt(rows)}\n\nTimes are the local save only; the sync client uploads afterwards — use the ping test for that.`);
     } catch (e) { setMsg('Test failed: ' + (e?.message || e)); }
@@ -769,15 +769,6 @@ function ThreeDXPanel({ driveToken, isManager, onClose }) {
     catch (e) { setMsg('Test failed: ' + e.message); }
     setBusy(false);
   };
-  const migrate = async () => {
-    if (!window.confirm('Copy every file (except user logins) from Google Drive into the synced folder now?')) return;
-    setBusy(true); setMsg('Starting…');
-    try {
-      const r = await migrateGoogleToThreeDX(driveToken, (d, t, k) => setMsg(`Copying ${d}/${t} — ${k}`));
-      setMsg(`Done. Copied ${r.copied.length}, skipped ${r.skipped.length} (no file yet), failed ${r.failed.length}.${r.failed.length ? '\n' + r.failed.map(f => `${f.key}: ${f.error}`).join('\n') : ''}`);
-    } catch (e) { setMsg('Copy failed: ' + e.message); }
-    setBusy(false);
-  };
   const row = (label, ok, err, last) => (
     <div style={{ display:'flex', justifyContent:'space-between', fontSize:12, padding:'6px 0', borderBottom:'1px solid var(--border)' }}>
       <span>{label}</span>
@@ -788,23 +779,14 @@ function ThreeDXPanel({ driveToken, isManager, onClose }) {
     <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.6)', zIndex:9999, display:'flex', alignItems:'center', justifyContent:'center', padding:16 }} onClick={onClose}>
       <div className="card" style={{ width:480, maxWidth:'100%', padding:20 }} onClick={e => e.stopPropagation()}>
         <div style={{ display:'flex', justifyContent:'space-between', marginBottom:10 }}>
-          <div style={{ fontWeight:700, fontSize:15 }}>☁ 3DEXPERIENCE storage</div>
+          <div style={{ fontWeight:700, fontSize:15 }}>☁ 3D Drive folder</div>
           <button className="btn btn-secondary btn-sm" onClick={onClose}>✕</button>
         </div>
         <div style={{ fontSize:11, color:'var(--text-muted)', marginBottom:10 }}>
-          {isManager
-            ? <>The synced 3D Drive folder is the <b>main store</b>. Every save also goes to Google Drive in the background as a backup. Logins stay on Google Drive.</>
-            : <>Your changes are saved to the shared 3D Drive folder and shared with the team automatically.</>}
+          Your changes are saved to the shared 3D Drive folder and shared with the team automatically.
         </div>
         {!supportsSyncFolder() && <div style={{ fontSize:12, color:'#fca5a5', marginBottom:8 }}>⚠ This browser can’t access folders — use Chrome or Edge.</div>}
         {row(st.threeDX.folder ? `Folder: ${st.threeDX.folder}` : 'Synced folder', st.threeDX.enabled && !st.threeDX.lastError, st.threeDX.lastError || (st.threeDX.permission === 'needs-permission' ? 'permission needed — click Reconnect' : ''), st.threeDX.lastOk)}
-        {isManager && row('Google Drive (backup)', !!st.google.lastOk && !st.google.lastError, st.google.lastError, st.google.lastOk)}
-        {isManager && (
-          <label style={{ display:'flex', gap:8, alignItems:'flex-start', fontSize:11, margin:'10px 0', cursor:'pointer' }}>
-            <input type="checkbox" checked={safeMode} onChange={e => { setStorageMode(e.target.checked ? 'newest' : 'folder'); setSafeMode(e.target.checked); }} style={{ marginTop:2 }} />
-            <span><b>Extra-safe reads</b> — also check the Google backup on every read and use whichever copy is newer. Slower, but protects against the sync client being behind. Turn on if you see lost edits or conflict copies.</span>
-          </label>
-        )}
         {st.threeDX.conflicts.length > 0 && (
           <div style={{ fontSize:11, color:'#fcd34d', margin:'10px 0', padding:8, borderRadius:8, background:'rgba(245,158,11,0.1)' }}>
             ⚠ The sync client created conflict copies (two people saved the same file at once):<br />{st.threeDX.conflicts.join(', ')}<br />
@@ -815,8 +797,7 @@ function ThreeDXPanel({ driveToken, isManager, onClose }) {
           <button className="btn btn-primary btn-sm" disabled={!supportsSyncFolder()} onClick={choose}>{st.threeDX.folder ? 'Change folder' : '📁 Choose synced folder'}</button>
           {st.threeDX.permission === 'needs-permission' && <button className="btn btn-secondary btn-sm" onClick={regrant}>🔓 Reconnect folder</button>}
           <button className="btn btn-secondary btn-sm" disabled={busy || !st.threeDX.enabled} onClick={test}>Test</button>
-          {isManager && <button className="btn btn-secondary btn-sm" disabled={busy || !st.threeDX.enabled} onClick={migrate}>Copy Google → folder</button>}
-          {st.threeDX.folder && <button className="btn btn-secondary btn-sm" onClick={async () => { await disconnectSyncFolder(); setMsg(isManager ? 'Folder disconnected — saving to Google Drive only.' : 'Folder disconnected.'); }}>Disconnect</button>}
+          {st.threeDX.folder && <button className="btn btn-secondary btn-sm" onClick={async () => { await disconnectSyncFolder(); setMsg('Folder disconnected.'); }}>Disconnect</button>}
         </div>
         {st.threeDX.enabled && (
           <div style={{ marginTop:14, paddingTop:12, borderTop:'1px solid var(--border)' }}>
@@ -829,6 +810,109 @@ function ThreeDXPanel({ driveToken, isManager, onClose }) {
           </div>
         )}
         {msg && <pre style={{ whiteSpace:'pre-wrap', fontFamily:'DM Mono, monospace', fontSize:11, marginTop:12, padding:10, borderRadius:8, background:'rgba(255,255,255,0.05)' }}>{msg}</pre>}
+      </div>
+    </div>
+  );
+}
+
+// ── Storage Admin (owner only) ──────────────────────────────────────────────
+// Everything about the Google Drive backup lives here and nowhere else.
+//  • Not in the navigation for anyone except MBA47.
+//  • Renders nothing for any other user, even if the page id is forced.
+//  • Needs the owner's password again to open (re-checked every time — it does
+//    not reuse the login), locks itself after 10 minutes, and locks out for a
+//    minute after 5 wrong attempts.
+function StorageAdminPage({ currentUser, driveToken }) {
+  const OWNER = 'MBA47';
+  const [unlocked, setUnlocked] = useState(false);
+  const [pw, setPw]             = useState('');
+  const [err, setErr]           = useState('');
+  const [fails, setFails]       = useState(0);
+  const [lockedUntil, setLockedUntil] = useState(0);
+  const [st, setSt]             = useState(getSyncStatus());
+  const [msg, setMsg]           = useState('');
+  const [busy, setBusy]         = useState(false);
+  const [safeMode, setSafeMode] = useState(getStorageMode() === 'newest');
+  const idle = useRef(null);
+  useEffect(() => onSyncStatus(setSt), []);
+  const armLock = useCallback(() => {
+    clearTimeout(idle.current);
+    idle.current = setTimeout(() => setUnlocked(false), 10 * 60 * 1000);
+  }, []);
+  useEffect(() => { if (unlocked) armLock(); return () => clearTimeout(idle.current); }, [unlocked, armLock]);
+
+  if (currentUser !== OWNER) return null;
+
+  const unlock = () => {
+    if (Date.now() < lockedUntil) { setErr('Too many attempts — wait a minute.'); return; }
+    if (checkPassword(OWNER, pw)) { setUnlocked(true); setErr(''); setFails(0); setPw(''); }
+    else {
+      const n = fails + 1; setFails(n); setPw('');
+      if (n >= 5) { setLockedUntil(Date.now() + 60000); setFails(0); setErr('Too many attempts — locked for a minute.'); }
+      else setErr('Incorrect password.');
+    }
+  };
+
+  if (!unlocked) {
+    return (
+      <div>
+        <PageHeader title="Storage Admin" sub="Owner only" />
+        <div className="card" style={{ maxWidth: 380, padding: 20 }}>
+          <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 6 }}>🔒 Confirm it’s you</div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 12 }}>Enter your password again to open this page.</div>
+          <input className="input" type="password" autoFocus placeholder="Password" value={pw}
+            onChange={e => setPw(e.target.value)} onKeyDown={e => e.key === 'Enter' && unlock()} />
+          {err && <div style={{ color: '#fca5a5', fontSize: 12, marginTop: 8 }}>{err}</div>}
+          <button className="btn btn-primary" style={{ marginTop: 12, width: '100%' }} onClick={unlock}>Unlock</button>
+        </div>
+      </div>
+    );
+  }
+
+  const ago = t => t ? new Date(t).toLocaleTimeString('en-GB') : '—';
+  const run = async (label, fn) => { armLock(); setBusy(true); setMsg(label); try { await fn(); } catch (e) { setMsg('Failed: ' + (e?.message || e)); } setBusy(false); };
+  const migrate = () => {
+    if (!window.confirm('Copy every file (except user logins) from the Google backup into the 3D Drive folder? Files already in the folder are overwritten with the Google version.')) return;
+    run('Starting…', async () => {
+      const r = await migrateGoogleToThreeDX(driveToken, (d, t, k) => setMsg(`Copying ${d}/${t} — ${k}`));
+      setMsg(`Done. Copied ${r.copied.length}, skipped ${r.skipped.length} (no file yet), failed ${r.failed.length}.${r.failed.length ? '\n' + r.failed.map(f => `${f.key}: ${f.error}`).join('\n') : ''}`);
+    });
+  };
+  const fullTest = () => run('Running…', async () => {
+    const fmt = rows => rows.map(r => `${r.ok ? '✓' : '✗'} ${r.target.padEnd(7)} ${r.step.padEnd(18)} ${String(r.ms).padStart(5)} ms${r.ok ? '' : '   ← ' + r.detail}`).join('\n');
+    const rows = await runFileLifecycleTest(driveToken, (_r, all) => setMsg('Running…\n' + fmt(all)));
+    setMsg(`${rows.some(r => !r.ok) ? '✗ Some steps failed' : '✓ All steps passed'}\n\n${fmt(rows)}`);
+  });
+  const stat = (label, ok, e, last) => (
+    <div style={{ display:'flex', justifyContent:'space-between', fontSize:12.5, padding:'8px 0', borderBottom:'1px solid var(--border)' }}>
+      <span>{label}</span>
+      <span style={{ color: e ? '#fca5a5' : ok ? '#6ee7b7' : 'var(--text-muted)', textAlign:'right', maxWidth:360 }}>{e ? `✗ ${e}` : ok ? `✓ last write ${ago(last)}` : 'no writes yet this session'}</span>
+    </div>
+  );
+  return (
+    <div onMouseMove={armLock} onKeyDown={armLock}>
+      <PageHeader title="Storage Admin" sub="Owner only · locks after 10 minutes idle"
+        actions={<button className="btn btn-secondary btn-sm" onClick={() => setUnlocked(false)}>🔒 Lock now</button>} />
+      <div className="card" style={{ padding: 18, maxWidth: 640 }}>
+        <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 4 }}>Google Drive backup</div>
+        <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 10 }}>
+          The 3D Drive folder is the main store. Every save is also written here in the background. Not visible to anyone else.
+        </div>
+        {stat('3D Drive folder' + (st.threeDX.folder ? ` (${st.threeDX.folder})` : ''), st.threeDX.enabled && !st.threeDX.lastError, st.threeDX.lastError, st.threeDX.lastOk)}
+        {stat('Google Drive backup', !!st.google.lastOk && !st.google.lastError, st.google.lastError, st.google.lastOk)}
+        <label style={{ display:'flex', gap:8, alignItems:'flex-start', fontSize:12, margin:'14px 0', cursor:'pointer' }}>
+          <input type="checkbox" checked={safeMode} onChange={e => { setStorageMode(e.target.checked ? 'newest' : 'lite'); setSafeMode(e.target.checked); }} style={{ marginTop:2 }} />
+          <span><b>Maximum-safety reads</b> — always download and compare the full Google copy on every read. Not normally needed: the app already does a quick freshness check and fetches the backup only when the sync client is behind.</span>
+        </label>
+        <div style={{ display:'flex', gap:8, flexWrap:'wrap' }}>
+          <button className="btn btn-secondary btn-sm" disabled={busy || !st.threeDX.enabled} onClick={migrate}>Copy Google → folder</button>
+          <button className="btn btn-secondary btn-sm" disabled={busy} onClick={fullTest}>Full file test (folder + Google)</button>
+        </div>
+        {msg && <pre style={{ whiteSpace:'pre-wrap', fontFamily:'DM Mono, monospace', fontSize:11, marginTop:14, padding:10, borderRadius:8, background:'rgba(255,255,255,0.05)' }}>{msg}</pre>}
+      </div>
+      <div className="card" style={{ padding: 18, maxWidth: 640, marginTop: 14, fontSize: 12, color: 'var(--text-secondary)' }}>
+        <div style={{ fontWeight: 700, marginBottom: 6 }}>Still stored only on Google</div>
+        User logins and password registry · profile pictures · Absence and Overtime Google Sheets · activity logs.
       </div>
     </div>
   );
@@ -1188,6 +1272,7 @@ const NAV = [
   { section: 'Account', items: [
     { id: 'settings',  icon: '🔧', label: 'Settings',       managerOnly: true },
     { id: 'logs',      icon: '📋', label: 'Activity Logs',  managerOnly: true },
+    { id: 'storageadmin', icon: '🗄', label: 'Storage Admin', managerOnly: true },
     { id: 'myaccount', icon: '👤', label: 'My Account'      },
   ]},
 ];
@@ -5439,6 +5524,7 @@ export default function App() {
         syncUsersToSheet={syncUsersToSheet}
         driveWriteJson={driveWriteJson}
       />;
+      case 'storageadmin': return currentUser === 'MBA47' ? <StorageAdminPage currentUser={currentUser} driveToken={driveToken} /> : null;
       case 'myaccount':  return <MyAccount currentUser={currentUser} users={users} setUsers={setUsers} driveToken={driveToken} profilePics={profilePics} setProfilePicsState={setProfilePicsState} />;
       default: return <p className="muted-sm">Page coming soon</p>;
     }
@@ -5609,7 +5695,7 @@ export default function App() {
                 {sidebarOpen ? (tdxState.threeDX.permission === 'needs-permission' ? '🔓 Reconnect 3D Drive folder' : '☁ 3D Drive folder') : '☁'}
               </button>
             )}
-            {showTdx && <ThreeDXPanel driveToken={driveToken} isManager={isManager} onClose={() => setShowTdx(false)} />}
+            {showTdx && <ThreeDXPanel driveToken={driveToken} onClose={() => setShowTdx(false)} />}
             {!driveToken && !connectingDrive && (
               <button style={{ width:'100%', marginBottom:4, fontSize:9, padding:'3px 0', background:'rgba(251,191,36,0.1)', border:'1px solid rgba(251,191,36,0.3)', borderRadius:5, color:'#fcd34d', cursor:'pointer' }} onClick={connectDrive}>
                 {sidebarOpen ? (isManager ? '📁 Reconnect Drive' : '🔄 Reconnect') : '📁'}
