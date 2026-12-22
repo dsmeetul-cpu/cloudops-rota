@@ -794,7 +794,7 @@ function CellEditorPopover({ cell, users, rota, holidays, UK_BANK_HOLIDAYS, upgr
 function RotaContent({
   users, rota, setRota, holidays, upgrades, swapRequests, setSwapRequests,
   toil, isManager, UK_BANK_HOLIDAYS, generateRota, generateICalFeed, downloadIcal,
-  onCallGapLog, setOnCallGapLog, appSettings, setAppSettings,
+  onCallGapLog, setOnCallGapLog, appSettings, setAppSettings, onEditingToggle,
 }) {
   // ── Global OnCall assignments (WD / WE per week) ─────────────────────────
   // Saved locally in the browser so it always works, and also pushed into
@@ -1364,7 +1364,7 @@ function RotaContent({
         }}>
           {/* Lock row */}
           <div style={{ display:'flex', alignItems:'center', gap:12, marginBottom:managerUnlocked?12:0, flexWrap:'wrap' }}>
-            <button onClick={() => setManagerUnlocked(p=>!p)} style={{
+            <button onClick={() => { const next = !managerUnlocked; setManagerUnlocked(next); if (onEditingToggle) onEditingToggle(next); }} style={{
               display:'flex', alignItems:'center', gap:7,
               background: managerUnlocked?'rgba(239,68,68,0.13)':'rgba(34,197,94,0.1)',
               border:`1.5px solid ${managerUnlocked?'#ef4444':'#22c55e'}`,
