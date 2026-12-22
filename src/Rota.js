@@ -1022,7 +1022,7 @@ function RotaContent({
     const bankDates = new Set((UK_BANK_HOLIDAYS || []).map(b => b.date));
     const onCallUsers = users.filter(u => isOnCallActive(u, from));
     const fresh = sanitiseRota(generateRota(onCallUsers, from, weeks));
-    const rep = { from, to, added: 0, kept: 0, holiday: 0, toil: 0, bank: 0, conflicts: 0, skipped: [] };
+    const rep = { from, to, added: 0, kept: 0, holiday: 0, toil: 0, bank: 0, conflicts: 0, monday: 0, skipped: [] };
     const next = {};
     users.forEach(u => {
       const cur = { ...(rota[u.id] || {}) };
@@ -1044,6 +1044,18 @@ function RotaContent({
         if (shift === 'daily' && bankDates.has(ds)) { rep.bank++; return; }
         cur[ds] = shift;
         rep.added++;
+      });
+      // Weekend on-call runs Fri 19:00 → Mon 07:00, so a generated weekend needs the Monday
+      // (or the Tuesday after a bank-holiday Monday) too, or payroll under-pays the block.
+      // Only an EMPTY / Off cell is filled — manual, locked and leave cells are never touched.
+      Object.keys(cur).filter(ds => cur[ds] === 'weekend' && ds >= from && ds < to).forEach(ds => {   // generated or already there
+        if (new Date(ds + 'T12:00:00').getDay() !== 0) return;                    // Sunday ends the block
+        const addD = (d, n) => { const x = new Date(d + 'T12:00:00'); x.setDate(x.getDate() + n); return x.toISOString().slice(0, 10); };
+        const mon = addD(ds, 1);
+        const target = bankDates.has(mon) ? addD(mon, 1) : mon;
+        if (isLocked(u.id, target) || (cur[target] && cur[target] !== 'off')) return;
+        if (!isOnCallActive(u, target) || leaveReason(u.id, target)) return;
+        cur[target] = 'weekend'; rep.monday++;
       });
       next[u.id] = cur;
     });
@@ -1455,7 +1467,7 @@ function RotaContent({
             <button onClick={() => setGenReport(null)} style={{ background:'none', border:'none', color:'#64748b', cursor:'pointer' }}>✕</button>
           </div>
           <div style={{ marginTop:4 }}>
-            {genReport.added} shifts added · {genReport.kept} existing/locked kept · {genReport.holiday} skipped (holiday) · {genReport.toil} skipped (TOIL)
+            {genReport.added} shifts added{genReport.monday > 0 ? ` (incl. ${genReport.monday} Monday handover${genReport.monday !== 1 ? 's' : ''})` : ''} · {genReport.kept} existing/locked kept · {genReport.holiday} skipped (holiday) · {genReport.toil} skipped (TOIL)
             {genReport.bank > 0 && ` · ${genReport.bank} daily shifts skipped (bank holiday)`}
           </div>
           {(genReport.holiday + genReport.toil > 0) && (
