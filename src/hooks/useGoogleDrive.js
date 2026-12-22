@@ -80,6 +80,10 @@ const FILES = {
   profilePics:  'profile_pictures.json',
 };
 const FOLDER_ONLY_KEYS = new Set(['profilePics']);
+// Google is used for LOGIN ONLY (the users list, the password registry and Google sign-in).
+// All other data lives in the 3D Drive folder and is never written to / read from Google.
+// (Set to true to bring back the old Google backup behaviour.)
+const GOOGLE_FOR_DATA = false;
 
 // ── Encrypted files (Pay Config) ────────────────────────────────────────────
 // Stored in the folder (and the Google backup) as an AES-256-GCM envelope, so
@@ -841,9 +845,12 @@ async function googleTracked(fn) {
 
 export async function driveWrite(token, key, data, opts = {}) {
   if (ENCRYPTED_KEYS.has(key)) data = await encryptEnvelope(data);   // throws while locked — never writes plain text
-  if (!usesTdx(key)) { const r = await googleTracked(() => googleWrite(token, key, data, opts)); noteOwnWrite(key); return r; }
+  if (!usesTdx(key)) {
+    if (!GOOGLE_FOR_DATA && !GOOGLE_ONLY_KEYS.has(key)) throw new Error('The 3D Drive folder is not connected — nothing was saved. Reconnect the folder and try again.');
+    const r = await googleTracked(() => googleWrite(token, key, data, opts)); noteOwnWrite(key); return r;
+  }
   const body = JSON.stringify(data, null, 2);
-  if (FOLDER_ONLY_KEYS.has(key)) {            // no Google copy at all
+  if (FOLDER_ONLY_KEYS.has(key) || !GOOGLE_FOR_DATA) {            // no Google copy at all
     try { await tdxWrite(key, body, 'application/json'); }
     catch (e) { throw new Error(`Could not save to the 3D Drive folder (${e.message}). Check the folder connection.`); }
     noteOwnWrite(key); return {};
@@ -887,7 +894,8 @@ const googleTime = (key) => Date.parse(fileMeta[key]?.modifiedTime || '') || 0;
 // and written back over newer data. If one side is behind it is brought up to date.
 export async function driveRead(token, key) { return decodeIfEnc(key, await driveReadRaw(token, key)); }
 async function driveReadRaw(token, key) {
-  if (!usesTdx(key)) return googleRead(token, key);
+  if (!usesTdx(key)) return (GOOGLE_FOR_DATA || GOOGLE_ONLY_KEYS.has(key)) ? googleRead(token, key) : null;
+  if (!GOOGLE_FOR_DATA) return tdxReadRaw(key, false);                 // folder only
   if (STORAGE_MODE !== 'newest') {
     // Main store first; Google is only consulted if the folder has no usable copy —
     // or (lite mode) if Google's copy is clearly newer than the folder's.
@@ -921,6 +929,10 @@ async function driveReadRaw(token, key) {
 }
 
 export async function driveWriteBinary(token, key, arrayBuffer, opts = {}) {
+  if (!GOOGLE_FOR_DATA) {
+    if (!usesTdx(key)) throw new Error('The 3D Drive folder is not connected — nothing was saved.');
+    await tdxWrite(key, arrayBuffer, opts.mimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); noteOwnWrite(key); return {};
+  }
   if (!usesTdx(key)) { const r = await googleTracked(() => googleWriteBinary(token, key, arrayBuffer, opts)); noteOwnWrite(key); return r; }
   const mime = opts.mimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
   const backup = googleTracked(() => googleWriteBinary(token, key, arrayBuffer, { ...opts, skipConflictCheck: true })).catch(e => { console.warn('Backup write failed:', e.message); return null; });
@@ -933,6 +945,7 @@ export async function driveWriteBinary(token, key, arrayBuffer, opts = {}) {
 }
 
 export async function driveReadBinary(token, key) {
+  if (!GOOGLE_FOR_DATA) return usesTdx(key) ? tdxReadRaw(key, true) : null;
   if (!usesTdx(key)) return googleReadBinary(token, key);
   if (STORAGE_MODE === 'folder') {
     try { const b = await tdxReadRaw(key, true); if (b) return b; }
@@ -978,14 +991,14 @@ export async function loadAllFromDrive(token, defaults) {
   return r;
 }
 async function loadAllRaw(token, defaults) {
-  if (!tdxEnabled() || STORAGE_MODE === 'newest') return loadCompare(token, defaults);
+  if (GOOGLE_FOR_DATA && (!tdxEnabled() || STORAGE_MODE === 'newest')) return loadCompare(token, defaults);
 
   // ── Folder is the main store ──
   const keys = Object.keys(FILES);
   const result = {};
   keys.forEach(k => { result[k] = defaults[k] ?? null; });
   let haveList = true;
-  try { await tdxList(); } catch (e) { haveList = false; status.threeDX.lastError = e.message; emitStatus(); }
+  try { if (!tdxEnabled()) throw new Error('3D Drive folder not connected'); await tdxList(); } catch (e) { haveList = false; status.threeDX.lastError = e.message; emitStatus(); }
 
   const fromFolder = {};
   if (haveList) {
@@ -995,12 +1008,12 @@ async function loadAllRaw(token, defaults) {
     }));
   }
   // lite mode: drop folder copies that Google has a clearly NEWER version of.
-  if (STORAGE_MODE === 'lite' && haveList) {
+  if (GOOGLE_FOR_DATA && STORAGE_MODE === 'lite' && haveList) {
     const times = await googleFreshness(token);
     Object.keys(fromFolder).forEach(k => { if (!FOLDER_ONLY_KEYS.has(k) && googleIsNewer(times, k)) delete fromFolder[k]; });
   }
   // Google only for: logins, and anything the folder doesn't have a usable (current) copy of.
-  const need = keys.filter(k => k !== 'oncallPlanning' && (GOOGLE_ONLY_KEYS.has(k) || !(k in fromFolder)));
+  const need = keys.filter(k => k !== 'oncallPlanning' && (GOOGLE_ONLY_KEYS.has(k) || (GOOGLE_FOR_DATA && !(k in fromFolder))));
   const fromGoogle = await googleFetchKeys(token, need);
   keys.forEach(k => {
     if (k in fromFolder) result[k] = fromFolder[k];
@@ -1080,7 +1093,8 @@ export function subscribeToChanges(token, { keys, onChange, intervalMs } = {}) {
       const useT = tdxEnabled();
       let times;
       if (useT) { await tdxList(); times = {}; Object.keys(tdxMeta).forEach(k => { times[k] = tdxMeta[k].modifiedTime; }); }
-      else times = await googleListMeta(token);
+      else if (GOOGLE_FOR_DATA) times = await googleListMeta(token);
+      else { busy = false; return; }
       for (const key of watch) {
         const mt = (useT && !GOOGLE_ONLY_KEYS.has(key)) ? times[key] : (useT ? undefined : times[key]);
         if (!mt) continue;
@@ -1296,4 +1310,60 @@ export function downloadIcal(icalContent, filename = 'cloudops-rota.ics') {
   a.download = filename;
   a.click();
   URL.revokeObjectURL(url);
+}
+
+
+// ═══ Rota restore points & versions — one small file each, in <synced folder>/Rota_Files ═══
+// Everything lives in a sub-folder of the 3D Drive folder the app is connected to
+// (e.g. CRO_ROTA/Rota_Files). Newest ROTA_KEEP files are kept; older ones are deleted.
+export const ROTA_DIR = 'Rota_Files';
+export const ROTA_KEEP = 30;
+async function rotaDir(create) {
+  if (!LOCAL.dir) throw new Error('The 3D Drive folder is not connected.');
+  try { return await LOCAL.dir.getDirectoryHandle(ROTA_DIR, { create }); }
+  catch (e) { if (!create && e.name === 'NotFoundError') return null; throw e; }
+}
+const ROTA_NAME = /^rota_(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})(\d{3})_(restore|version)_([A-Za-z0-9]*)\.json$/;
+export async function listRotaFiles() {
+  if (!LOCAL.dir) return [];
+  const d = await rotaDir(false); if (!d) return [];
+  const out = [];
+  for await (const [name, h] of d.entries()) {
+    if (h.kind !== 'file') continue;
+    const m = name.match(ROTA_NAME); if (!m) continue;
+    const f = await h.getFile(); if (!f.size) continue;        // sync client still writing it
+    out.push({ name, size: f.size, kind: m[8], by: m[9], at: `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}.${m[7]}Z` });
+  }
+  return out.sort((a, b) => b.name.localeCompare(a.name));      // newest first
+}
+export async function readRotaFile(name) {
+  const d = await rotaDir(false); if (!d) throw new Error('Rota_Files folder not found.');
+  const f = await (await d.getFileHandle(name)).getFile();
+  return JSON.parse(await f.text());
+}
+export async function deleteRotaFile(name) {
+  const d = await rotaDir(false); if (!d) return;
+  await d.removeEntry(name);
+}
+// kind: 'restore' | 'version'. Skips (returns {skipped:true}) when the rota is identical to the
+// newest saved file, unless force is set. Prunes to ROTA_KEEP afterwards.
+export async function saveRotaFile({ kind, by, label, rota, force }) {
+  const d = await rotaDir(true);
+  const json = JSON.stringify(rota || {});
+  if (json.length < 20) return { skipped: true, reason: 'empty' };      // never store an empty rota
+  const existing = await listRotaFiles();
+  if (!force && existing.length) {
+    try { const newest = await readRotaFile(existing[0].name); if (JSON.stringify(newest.rota) === json) return { skipped: true, reason: 'unchanged' }; } catch (_) {}
+  }
+  const t = new Date(), p = (n, w = 2) => String(n).padStart(w, '0');
+  const stamp = `${t.getUTCFullYear()}${p(t.getUTCMonth() + 1)}${p(t.getUTCDate())}-${p(t.getUTCHours())}${p(t.getUTCMinutes())}${p(t.getUTCSeconds())}${p(t.getUTCMilliseconds(), 3)}`;
+  const name = `rota_${stamp}_${kind === 'restore' ? 'restore' : 'version'}_${String(by || '').replace(/[^A-Za-z0-9]/g, '')}.json`;
+  const fh = await d.getFileHandle(name, { create: true });
+  const w = await fh.createWritable();
+  await w.write(JSON.stringify({ format: 1, kind, label: label || '', by: by || '', at: t.toISOString(), rota }, null, 1));
+  await w.close();
+  let pruned = 0;
+  const all = await listRotaFiles();
+  for (const old of all.slice(ROTA_KEEP)) { try { await deleteRotaFile(old.name); pruned++; } catch (_) {} }
+  return { name, pruned };
 }
