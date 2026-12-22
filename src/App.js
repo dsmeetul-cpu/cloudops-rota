@@ -8,10 +8,10 @@ import {
   initGoogleAuth, gapiLoad, loadAllFromDrive, driveWrite, driveRead,
   generateICalFeed, downloadIcal, DriveConflictError,
   subscribeToChanges, onSyncStatus, getSyncStatus,
-  migrateGoogleToThreeDX, testThreeDXConnection,
+  testThreeDXConnection,
   pickSyncFolder, restoreSyncFolder, disconnectSyncFolder, supportsSyncFolder,
   runFileLifecycleTest, sendSyncPing, setEchoResponder, echoResponderOn,
-  getStorageMode, setStorageMode,
+  listRotaFiles, readRotaFile, deleteRotaFile, saveRotaFile, ROTA_DIR, ROTA_KEEP,
 } from './hooks/useGoogleDrive';
 import {
   DEFAULT_USERS, DEFAULT_HOLIDAYS, DEFAULT_INCIDENTS, DEFAULT_TIMESHEETS,
@@ -41,6 +41,8 @@ import TeamChat from './TeamChat';
 // Drive account: dsmeetul@gmail.com  |  Folder: CloudOps-Rota
 // All app data is stored in this Drive. Engineers never need to connect manually.
 // ─────────────────────────────────────────────────────────────────────────────
+// Google is used for LOGIN ONLY. The Absence / Overtime Google Sheet sync is switched off.
+const GOOGLE_SHEETS_ENABLED = false;
 const GOOGLE_CLIENT_ID = process.env.REACT_APP_GOOGLE_CLIENT_ID || '771489989549-di3h0cglt71ed7hmgtknksm3ks0afdtj.apps.googleusercontent.com';
 
 // ── AUTH & DRIVE HELPERS ────────────────────────────────────────────────────
@@ -829,47 +831,66 @@ function countRotaDiffs(a, b) {
   return n;
 }
 
-function RotaRestoreModal({ history, rota, onRestore, onSnapshot, onClose }) {
-  const [sel, setSel] = useState(null);
-  const fmt = iso => new Date(iso).toLocaleString('en-GB', { weekday:'short', day:'numeric', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
-  const rows = history.map(h => ({ ...h, diffs: countRotaDiffs(h.rota, rota) }));
-  const chosen = rows.find(r => r.id === sel);
+// Page (manager only): every restore point / version is its own small file in
+// <3D Drive folder>/Rota_Files. The newest ROTA_KEEP are kept; older ones are deleted.
+function RotaVersionsPage({ files, folderName, connected, rota, onRefresh, onSave, onRestore, onDelete }) {
+  const [label, setLabel]     = useState('');
+  const [sel, setSel]         = useState(null);
+  const [info, setInfo]       = useState({});          // name -> { label, diffs }
+  const [working, setWorking] = useState(false);
+  const [msg, setMsg]         = useState('');
+  useEffect(() => { onRefresh(); }, []); // eslint-disable-line
+  const fmt = iso => new Date(iso).toLocaleString('en-GB', { weekday:'short', day:'numeric', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit' });
+  const kindLabel = k => (k === 'restore' ? 'Restore point' : 'Version');
+  const pick = async (f) => {
+    setSel(f.name);
+    if (info[f.name]) return;
+    try { const d = await readRotaFile(f.name); setInfo(x => ({ ...x, [f.name]: { label: d.label || '', diffs: countRotaDiffs(d.rota, rota) } })); }
+    catch (e) { setInfo(x => ({ ...x, [f.name]: { label: '(could not read this file)', diffs: -1 } })); }
+  };
+  const act = async (fn) => { setWorking(true); setMsg(''); try { setMsg(await fn() || ''); } catch (e) { setMsg('Failed: ' + (e?.message || e)); } setWorking(false); };
+  const chosen = files.find(f => f.name === sel);
+  const download = () => act(async () => {
+    const d = await readRotaFile(chosen.name);
+    const url = URL.createObjectURL(new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' }));
+    const a = document.createElement('a'); a.href = url; a.download = chosen.name; a.click(); URL.revokeObjectURL(url);
+    return 'Downloaded.';
+  });
   return (
-    <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.6)', zIndex:9999, display:'flex', alignItems:'center', justifyContent:'center', padding:16 }} onClick={onClose}>
-      <div className="card" style={{ width:560, maxWidth:'100%', maxHeight:'85vh', display:'flex', flexDirection:'column', padding:20 }} onClick={e => e.stopPropagation()}>
-        <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:6 }}>
-          <div style={{ fontWeight:700, fontSize:15 }}>⏪ Restore a previous rota</div>
-          <button className="btn btn-secondary btn-sm" onClick={onClose}>✕</button>
-        </div>
+    <div>
+      <PageHeader title="Rota Versions" sub={`Manager only · saved in ${folderName || 'your 3D Drive folder'}/${ROTA_DIR} · newest ${ROTA_KEEP} kept`} />
+      {!connected && <div className="card" style={{ padding:14, marginBottom:12, color:'#fca5a5', fontSize:12.5 }}>The 3D Drive folder is not connected, so versions can’t be saved or listed. Reconnect it from the sidebar first.</div>}
+      <div className="card" style={{ padding:16, maxWidth:760 }}>
         <div style={{ fontSize:11.5, color:'var(--text-muted)', marginBottom:12 }}>
-          A version is stored automatically just before you start editing the rota. Restoring replaces the current rota for everyone; the current one is kept first, so you can undo a restore.
+          A <b>restore point</b> is saved automatically each time you click “Click to enable editing” on the Rota (it captures the rota as it was before you edit). A <b>version</b> is saved when you lock editing again, or when you press the button below. Restoring replaces the current rota for everyone; the current rota is saved as a restore point first, so a restore can be undone.
         </div>
-        <div style={{ overflowY:'auto', flex:1, border:'1px solid var(--border)', borderRadius:8 }}>
-          {rows.length === 0 ? (
-            <div style={{ padding:24, textAlign:'center', color:'var(--text-muted)', fontSize:12.5 }}>
-              No earlier versions yet. One is saved automatically the next time you edit the rota, or press “Save restore point now”.
-            </div>
-          ) : rows.map(r => (
-            <div key={r.id} onClick={() => setSel(r.id)} style={{ display:'flex', justifyContent:'space-between', alignItems:'center', gap:10, padding:'10px 12px', cursor:'pointer', borderBottom:'1px solid var(--border)', background: sel === r.id ? 'rgba(99,102,241,0.18)' : 'transparent' }}>
+        <div style={{ display:'flex', gap:8, flexWrap:'wrap', marginBottom:14 }}>
+          <input className="input" style={{ flex:1, minWidth:200 }} placeholder="Optional note for this version, e.g. “After January changes”" value={label} onChange={e => setLabel(e.target.value)} />
+          <button className="btn btn-primary btn-sm" disabled={working || !connected} onClick={() => act(async () => { const r = await onSave(label); setLabel(''); return r; })}>💾 Save version now</button>
+          <button className="btn btn-secondary btn-sm" disabled={working} onClick={() => act(async () => { await onRefresh(); return ''; })}>↻ Refresh</button>
+        </div>
+        <div style={{ fontSize:11.5, fontFamily:'DM Mono, monospace', marginBottom:6, color: files.length >= ROTA_KEEP ? '#fcd34d' : 'var(--text-muted)' }}>{files.length} / {ROTA_KEEP} saved{files.length >= ROTA_KEEP ? ' — the oldest is deleted when a new one is added' : ''}</div>
+        <div style={{ border:'1px solid var(--border)', borderRadius:8, maxHeight:'50vh', overflowY:'auto' }}>
+          {files.length === 0 ? (
+            <div style={{ padding:24, textAlign:'center', color:'var(--text-muted)', fontSize:12.5 }}>Nothing saved yet. A restore point is created next time you enable editing on the Rota.</div>
+          ) : files.map(f => (
+            <div key={f.name} onClick={() => pick(f)} style={{ display:'flex', justifyContent:'space-between', alignItems:'center', gap:10, padding:'10px 12px', cursor:'pointer', borderBottom:'1px solid var(--border)', background: sel === f.name ? 'rgba(99,102,241,0.18)' : 'transparent' }}>
               <div>
-                <div style={{ fontSize:12.5, fontWeight:600 }}>{fmt(r.at)}</div>
-                <div style={{ fontSize:11, color:'var(--text-muted)' }}>{r.label}{r.by ? ` · ${r.by}` : ''}</div>
+                <div style={{ fontSize:12.5, fontWeight:600 }}>{fmt(f.at)}</div>
+                <div style={{ fontSize:11, color:'var(--text-muted)' }}>{kindLabel(f.kind)}{f.by ? ` · ${f.by}` : ''}{info[f.name]?.label ? ` · ${info[f.name].label}` : ''}</div>
               </div>
-              <div style={{ fontSize:11, fontFamily:'DM Mono, monospace', color: r.diffs ? '#fcd34d' : '#6ee7b7', whiteSpace:'nowrap' }}>
-                {r.diffs ? `${r.diffs} difference${r.diffs !== 1 ? 's' : ''} from now` : 'same as current'}
+              <div style={{ fontSize:11, fontFamily:'DM Mono, monospace', whiteSpace:'nowrap', color: f.kind === 'restore' ? '#a78bfa' : '#6ee7b7' }}>
+                {info[f.name] && info[f.name].diffs >= 0 ? (info[f.name].diffs ? `${info[f.name].diffs} differences from now` : 'same as current') : `${Math.round(f.size / 1024)} KB`}
               </div>
             </div>
           ))}
         </div>
-        <div style={{ display:'flex', gap:8, justifyContent:'space-between', marginTop:14, flexWrap:'wrap' }}>
-          <button className="btn btn-secondary btn-sm" onClick={onSnapshot}>💾 Save restore point now</button>
-          <div style={{ display:'flex', gap:8 }}>
-            <button className="btn btn-secondary btn-sm" onClick={onClose}>Cancel</button>
-            <button className="btn btn-primary btn-sm" disabled={!chosen || chosen.diffs === 0} onClick={() => {
-              if (window.confirm(`Restore the rota from ${fmt(chosen.at)}?\n\nThis replaces the current rota for everyone. The current version is saved first so you can undo.`)) onRestore(chosen);
-            }}>Restore this version</button>
-          </div>
+        <div style={{ display:'flex', gap:8, justifyContent:'flex-end', marginTop:14, flexWrap:'wrap' }}>
+          <button className="btn btn-secondary btn-sm" disabled={!chosen || working} onClick={download}>⬇ Download</button>
+          <button className="btn btn-secondary btn-sm" disabled={!chosen || working} onClick={() => { if (window.confirm(`Delete this ${kindLabel(chosen.kind).toLowerCase()} from ${fmt(chosen.at)}? This can’t be undone.`)) act(async () => { await onDelete(chosen.name); setSel(null); return 'Deleted.'; }); }}>🗑 Delete</button>
+          <button className="btn btn-primary btn-sm" disabled={!chosen || working || !connected} onClick={() => { if (window.confirm(`Restore the rota from ${fmt(chosen.at)}?\n\nThis replaces the current rota for everyone. The current rota is saved first so you can undo.`)) act(() => onRestore(chosen.name)); }}>⏪ Restore this one</button>
         </div>
+        {msg && <div style={{ fontSize:12, marginTop:10, color: msg.startsWith('Failed') ? '#fca5a5' : '#6ee7b7' }}>{msg}</div>}
       </div>
     </div>
   );
@@ -892,7 +913,6 @@ function StorageAdminPage({ currentUser, driveToken }) {
   const [st, setSt]             = useState(getSyncStatus());
   const [msg, setMsg]           = useState('');
   const [busy, setBusy]         = useState(false);
-  const [safeMode, setSafeMode] = useState(getStorageMode() === 'newest');
   const idle = useRef(null);
   useEffect(() => onSyncStatus(setSt), []);
   const armLock = useCallback(() => {
@@ -931,16 +951,9 @@ function StorageAdminPage({ currentUser, driveToken }) {
 
   const ago = t => t ? new Date(t).toLocaleTimeString('en-GB') : '—';
   const run = async (label, fn) => { armLock(); setBusy(true); setMsg(label); try { await fn(); } catch (e) { setMsg('Failed: ' + (e?.message || e)); } setBusy(false); };
-  const migrate = () => {
-    if (!window.confirm('Copy every file (except user logins) from the Google backup into the 3D Drive folder? Files already in the folder are overwritten with the Google version.')) return;
-    run('Starting…', async () => {
-      const r = await migrateGoogleToThreeDX(driveToken, (d, t, k) => setMsg(`Copying ${d}/${t} — ${k}`));
-      setMsg(`Done. Copied ${r.copied.length}, skipped ${r.skipped.length} (no file yet), failed ${r.failed.length}.${r.failed.length ? '\n' + r.failed.map(f => `${f.key}: ${f.error}`).join('\n') : ''}`);
-    });
-  };
   const fullTest = () => run('Running…', async () => {
     const fmt = rows => rows.map(r => `${r.ok ? '✓' : '✗'} ${r.target.padEnd(7)} ${r.step.padEnd(18)} ${String(r.ms).padStart(5)} ms${r.ok ? '' : '   ← ' + r.detail}`).join('\n');
-    const rows = await runFileLifecycleTest(driveToken, (_r, all) => setMsg('Running…\n' + fmt(all)));
+    const rows = await runFileLifecycleTest(driveToken, (_r, all) => setMsg('Running…\n' + fmt(all)), { folderOnly: true });
     setMsg(`${rows.some(r => !r.ok) ? '✗ Some steps failed' : '✓ All steps passed'}\n\n${fmt(rows)}`);
   });
   const stat = (label, ok, e, last) => (
@@ -954,31 +967,25 @@ function StorageAdminPage({ currentUser, driveToken }) {
       <PageHeader title="Storage Admin" sub="Owner only · locks after 10 minutes idle"
         actions={<button className="btn btn-secondary btn-sm" onClick={() => setUnlocked(false)}>🔒 Lock now</button>} />
       <div className="card" style={{ padding: 18, maxWidth: 640 }}>
-        <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 4 }}>Google Drive backup</div>
+        <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 4 }}>Storage</div>
         <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 10 }}>
-          The 3D Drive folder is the main store. Every save is also written here in the background. Not visible to anyone else.
+          All app data is stored in the 3D Drive folder. Google is used for sign-in only — no data is written to or read from Google Drive.
         </div>
         {stat('3D Drive folder' + (st.threeDX.folder ? ` (${st.threeDX.folder})` : ''), st.threeDX.enabled && !st.threeDX.lastError, st.threeDX.lastError, st.threeDX.lastOk)}
-        {stat('Google Drive backup', !!st.google.lastOk && !st.google.lastError, st.google.lastError, st.google.lastOk)}
-        <label style={{ display:'flex', gap:8, alignItems:'flex-start', fontSize:12, margin:'14px 0', cursor:'pointer' }}>
-          <input type="checkbox" checked={safeMode} onChange={e => { setStorageMode(e.target.checked ? 'newest' : 'lite'); setSafeMode(e.target.checked); }} style={{ marginTop:2 }} />
-          <span><b>Maximum-safety reads</b> — always download and compare the full Google copy on every read. Not normally needed: the app already does a quick freshness check and fetches the backup only when the sync client is behind.</span>
-        </label>
-        <div style={{ display:'flex', gap:8, flexWrap:'wrap' }}>
-          <button className="btn btn-secondary btn-sm" disabled={busy || !st.threeDX.enabled} onClick={migrate}>Copy Google → folder</button>
-          <button className="btn btn-secondary btn-sm" disabled={busy} onClick={fullTest}>Full file test (folder + Google)</button>
+        <div style={{ display:'flex', gap:8, flexWrap:'wrap', marginTop:14 }}>
+          <button className="btn btn-secondary btn-sm" disabled={busy} onClick={fullTest}>Full file test</button>
         </div>
         {msg && <pre style={{ whiteSpace:'pre-wrap', fontFamily:'DM Mono, monospace', fontSize:11, marginTop:14, padding:10, borderRadius:8, background:'rgba(255,255,255,0.05)' }}>{msg}</pre>}
       </div>
       <div className="card" style={{ padding: 18, maxWidth: 640, marginTop: 14 }}>
         <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 4 }}>🔐 Pay Config encryption</div>
         <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-          payconfig.json is stored as scrambled (AES-256) text in the 3D Drive folder and the Google backup. The app decrypts it automatically for everyone — no passphrase needed.
+          payconfig.json, toil.json and timekeeping.json are stored as scrambled (AES-256) text in the 3D Drive folder. The app decrypts it automatically for everyone — no passphrase needed.
         </div>
       </div>
       <div className="card" style={{ padding: 18, maxWidth: 640, marginTop: 14, fontSize: 12, color: 'var(--text-secondary)' }}>
-        <div style={{ fontWeight: 700, marginBottom: 6 }}>Still stored only on Google</div>
-        User logins and password registry · Absence and Overtime Google Sheets · activity logs.
+        <div style={{ fontWeight: 700, marginBottom: 6 }}>Google is used for</div>
+        Sign-in, the user list and the password registry only. (Activity logs are written by the separate Logs.js file — check it if you want those off Google too.)
       </div>
     </div>
   );
@@ -1300,6 +1307,7 @@ const NAV = [
   ]},
   { section: 'Operations', items: [
     { id: 'rota',      icon: '🔄', label: 'Rota'            },
+    { id: 'rotaversions', icon: '⏪', label: 'Rota Versions', managerOnly: true },
     { id: 'incidents', icon: '🚨', label: 'Incidents', badge: true },
   ]},
   { section: 'People', items: [
@@ -2203,7 +2211,7 @@ function Absence({ users, absences, setAbsences, currentUser, isManager, driveTo
   const ABSENCE_SHEET_NAME = 'CloudOps-Absences';
 
   const syncToSheet = async (updatedAbsences) => {
-    if (!driveToken) return;
+    if (!GOOGLE_SHEETS_ENABLED || !driveToken) return;
     setSyncing(true);
     try {
       // Find or create the sheet
@@ -2252,7 +2260,7 @@ function Absence({ users, absences, setAbsences, currentUser, isManager, driveTo
   };
 
   const loadFromSheet = async () => {
-    if (!driveToken) { setSheetMsg('⚠️ Not connected to Google Drive.'); return; }
+    if (!GOOGLE_SHEETS_ENABLED || !driveToken) { setSheetMsg('Google Sheets sync is switched off.'); return; }
     setSyncing(true);
     try {
       const listResp = await fetch(
@@ -2321,8 +2329,8 @@ function Absence({ users, absences, setAbsences, currentUser, isManager, driveTo
       <PageHeader title="Absence &amp; Sickness" sub={isManager ? 'Track all absences and sickness — synced to Google Sheet' : 'Track all absences and sickness'}
         actions={<>
           {isManager && selected.size > 0 && <button className="btn btn-danger btn-sm" onClick={deleteBulk}>🗑 Delete {selected.size}</button>}
-          {isManager && driveToken && <button className="btn btn-secondary btn-sm" onClick={loadFromSheet} disabled={syncing}>{syncing ? '⏳' : '📥'} Load from Sheet</button>}
-          {isManager && driveToken && <button className="btn btn-secondary btn-sm" onClick={() => syncToSheet()} disabled={syncing}>{syncing ? '⏳ Syncing…' : '📤 Sync to Sheet'}</button>}
+          {isManager && GOOGLE_SHEETS_ENABLED && driveToken && <button className="btn btn-secondary btn-sm" onClick={loadFromSheet} disabled={syncing}>{syncing ? '⏳' : '📥'} Load from Sheet</button>}
+          {isManager && GOOGLE_SHEETS_ENABLED && driveToken && <button className="btn btn-secondary btn-sm" onClick={() => syncToSheet()} disabled={syncing}>{syncing ? '⏳ Syncing…' : '📤 Sync to Sheet'}</button>}
           <button className="btn btn-primary" onClick={openAdd}>+ Log Absence</button>
         </>} />
 
@@ -2431,7 +2439,7 @@ function Overtime({ users, overtime: overtimeProp, setOvertime, currentUser, isM
   // Finds or creates CloudOps-Overtime sheet, writes all rows.
   // Also writes overtime.json so loadAllFromDrive picks it up on next load.
   const syncToSheet = async (updatedOT) => {
-    if (!driveToken) return;
+    if (!GOOGLE_SHEETS_ENABLED || !driveToken) return;
     setSheetSyncing(true);
     try {
       const data = updatedOT || overtime;
@@ -2520,7 +2528,7 @@ function Overtime({ users, overtime: overtimeProp, setOvertime, currentUser, isM
 
   // Load from Sheet — reads CloudOps-Overtime and overwrites local state + JSON
   const loadFromSheet = async () => {
-    if (!driveToken) { notifySheet('⚠️ Not connected to Google Drive.'); return; }
+    if (!GOOGLE_SHEETS_ENABLED || !driveToken) { notifySheet('Google Sheets sync is switched off.'); return; }
     setSheetSyncing(true);
     try {
       const listResp = await fetch(
@@ -2657,8 +2665,8 @@ function Overtime({ users, overtime: overtimeProp, setOvertime, currentUser, isM
       <PageHeader title="Overtime" sub={isManager ? 'Submit and approve overtime hours — synced to Google Sheet and Payroll' : 'Submit and approve overtime hours'}
         actions={<div style={{ display:'flex', gap:8 }}>
           {isManager && pending.length > 0 && <div style={{ background:'#ef4444', color:'#fff', borderRadius:12, padding:'4px 12px', fontSize:12, fontWeight:600, display:'flex', alignItems:'center' }}>⏳ {pending.length} pending</div>}
-          {isManager && driveToken && <button className="btn btn-secondary btn-sm" onClick={loadFromSheet} disabled={sheetSyncing}>{sheetSyncing ? '⏳' : '📥'} Load from Sheet</button>}
-          {isManager && driveToken && <button className="btn btn-secondary btn-sm" onClick={() => syncToSheet()} disabled={sheetSyncing}>{sheetSyncing ? '⏳ Syncing…' : '📤 Sync to Sheet'}</button>}
+          {isManager && GOOGLE_SHEETS_ENABLED && driveToken && <button className="btn btn-secondary btn-sm" onClick={loadFromSheet} disabled={sheetSyncing}>{sheetSyncing ? '⏳' : '📥'} Load from Sheet</button>}
+          {isManager && GOOGLE_SHEETS_ENABLED && driveToken && <button className="btn btn-secondary btn-sm" onClick={() => syncToSheet()} disabled={sheetSyncing}>{sheetSyncing ? '⏳ Syncing…' : '📤 Sync to Sheet'}</button>}
           <button className="btn btn-primary" onClick={openAdd}>+ Log Overtime</button>
         </div>} />
 
@@ -4738,10 +4746,8 @@ export default function App() {
   const [secureLinks, setSecureLinks] = useState([]);
   const [permissions,    setPermissions]    = useState({});
   const [permTemplates,  setPermTemplates]  = useState({});
-  // Version history of the rota (manager-only): newest first, max 20, each
-  // { id, at, by, label, rota }. Powers the "Restore previous version" button.
-  const [rotaHistory,    setRotaHistory]    = useState([]);
-  const [showRotaRestore, setShowRotaRestore] = useState(false);
+  // Rota restore points / versions: one file each in <3D Drive folder>/Rota_Files (manager only).
+  const [rotaFiles, setRotaFiles] = useState([]);
 
   const isManager = currentUser === 'MBA47';
 
@@ -4926,7 +4932,6 @@ export default function App() {
       if (data.whatsappChats != null) { const wc = data.whatsappChats; setWhatsappChats(wc?.chats ?? (Array.isArray(wc) ? wc : [])); }
       if (data.permissions     != null) setPermissions(data.permissions);
       if (data.permTemplates   != null) setPermTemplates(data.permTemplates);
-      if (Array.isArray(data.rotaHistory)) setRotaHistory(data.rotaHistory);
       setDriveReady(true);
       // ── CRITICAL FIX ──────────────────────────────────────────────────────
       // driveDataLoaded.current MUST be set before setDriveToken() fires.
@@ -5117,34 +5122,25 @@ export default function App() {
   useEffect(() => { save('contacts', contacts); },         [contacts]);
   // Pay Config is encrypted automatically by the storage layer (nothing to unlock).
   useEffect(() => { save('payconfig', payconfig); },       [payconfig]);
-  // ── Rota version history ──────────────────────────────────────────────────
-  // Each time the manager starts editing the rota, the version from BEFORE that
-  // editing burst is stored (a burst ends after 20s without changes). Remote
-  // updates and the first load are never stored as versions.
-  const rotaBaseline = useRef(null);
-  const rotaBurst    = useRef(null);
-  const rotaReadyAt  = useRef(0);
-  const pushRotaSnapshot = useCallback((snapRota, label) => {
-    if (!snapRota || JSON.stringify(snapRota).length < 20) return;       // never store an empty rota
-    setRotaHistory(h => {
-      const json = JSON.stringify(snapRota);
-      if (h.length && JSON.stringify(h[0].rota) === json) return h;       // identical to newest — skip
-      let next = [{ id: Date.now().toString(36), at: new Date().toISOString(), by: currentUser, label, rota: snapRota }, ...h].slice(0, 20);
-      while (next.length > 3 && JSON.stringify(next).length > 4000000) next = next.slice(0, -1);   // keep the file a sane size
-      return next;
-    });
-  }, [currentUser]);
-  useEffect(() => { rotaBaseline.current = null; rotaReadyAt.current = driveReady ? Date.now() : 0; }, [driveReady]);
-  useEffect(() => {
-    if (!isManager || !driveReady) return;
-    const remote = skipSaveOnce.current.rota && Date.now() - skipSaveOnce.current.rota < 5000;
-    if (rotaBaseline.current === null || remote || Date.now() - rotaReadyAt.current < 15000) { rotaBaseline.current = rota; return; }   // load / remote change → new starting point
-    if (rota === rotaBaseline.current) return;
-    if (!rotaBurst.current) pushRotaSnapshot(rotaBaseline.current, 'Before edit');
-    clearTimeout(rotaBurst.current);
-    rotaBurst.current = setTimeout(() => { rotaBurst.current = null; rotaBaseline.current = rota; }, 20000);
-  }, [rota]); // eslint-disable-line
-  useEffect(() => { if (isManager) save('rotaHistory', rotaHistory); }, [rotaHistory]); // eslint-disable-line
+  // ── Rota restore points & versions (files in <3D Drive folder>/Rota_Files) ──
+  const refreshRotaFiles = async () => { try { setRotaFiles(await listRotaFiles()); } catch (e) { console.warn('Rota_Files list failed:', e.message); } };
+  const saveRotaPoint = async (kind, label, force) => {
+    if (!isManager) return 'Only the manager can save rota versions.';
+    try {
+      const r = await saveRotaFile({ kind, by: currentUser, label, rota, force });
+      refreshRotaFiles();
+      if (r.skipped) return r.reason === 'unchanged' ? 'No changes since the last saved point — nothing new was saved.' : 'Nothing to save.';
+      return `Saved.${r.pruned ? ` ${r.pruned} oldest deleted (keeping the newest ${ROTA_KEEP}).` : ''}`;
+    } catch (e) { return 'Failed: ' + (e?.message || e); }
+  };
+  const restoreRotaFile = async (name) => {
+    const d = await readRotaFile(name);
+    if (!d || !d.rota) throw new Error('That file has no rota in it.');
+    await saveRotaFile({ kind: 'restore', by: currentUser, label: 'Before restore', rota, force: true });
+    setRota(sanitiseRota(d.rota));
+    refreshRotaFiles();
+    return 'Restored. The previous rota was saved as a restore point.';
+  };
 
   useEffect(() => { save('rota', rota); },                 [rota]);
   useEffect(() => { save('swapRequests', swapRequests); }, [swapRequests]);
@@ -5417,7 +5413,6 @@ export default function App() {
         if (data.whatsappChats != null) { const wc = data.whatsappChats; setWhatsappChats(wc?.chats ?? (Array.isArray(wc) ? wc : [])); }
         if (data.permissions   != null) setPermissions(data.permissions);
         if (data.permTemplates != null) setPermTemplates(data.permTemplates);
-        if (Array.isArray(data.rotaHistory)) setRotaHistory(data.rotaHistory);
         setLastSync(new Date());
         // Mark data loaded BEFORE setting token so saves don't fire with stale state
         driveDataLoaded.current = true;
@@ -5527,7 +5522,7 @@ export default function App() {
   const pendingSwaps = (swapRequests || []).filter(s => s.status === 'pending').length;
   const pageTitles = {
     dashboard: '📊 Dashboard', oncall: '📡 On-Call', myshift: '🗓 My Shift',
-    calendar: '📅 Calendar', rota: '📋 Rota', incidents: '🚨 Incidents',
+    calendar: '📅 Calendar', rota: '📋 Rota', rotaversions: '⏪ Rota Versions', incidents: '🚨 Incidents',
     timesheets: '⏱ Timesheets', holidays: '🌴 Holidays', swaps: '🔁 Shift Swaps',
     upgrades: '⬆ Upgrade Days', stress: '💆 Stress Score', toil: '⏰ TOIL',
     absence: '🏥 Absence', overtime: '💰 Overtime', logbook: '📔 Logbook',
@@ -5577,24 +5572,15 @@ export default function App() {
       case 'oncall':     return <OnCall {...props} />;
       case 'myshift':    return <MyShift {...props} />;
       case 'calendar':   return <CalendarPage users={users} rota={rota} holidays={holidays} upgrades={upgrades} absences={absences} incidents={incidents} UK_BANK_HOLIDAYS={UK_BANK_HOLIDAYS} currentUser={currentUser} isManager={isManager} calendarEvents={calendarEvents} setCalendarEvents={setCalendarEvents} userCalendars={userCalendars} setUserCalendars={setUserCalendars} />;
-      case 'rota':       return <>
-        {isManager && (
-          <div style={{ display:'flex', justifyContent:'flex-end', marginBottom:8 }}>
-            <button className="btn btn-secondary btn-sm" onClick={() => setShowRotaRestore(true)} title="Restore the rota to an earlier version (manager only)">⏪ Restore previous version</button>
-          </div>
-        )}
-        {isManager && showRotaRestore && (
-          <RotaRestoreModal history={rotaHistory} rota={rota}
-            onClose={() => setShowRotaRestore(false)}
-            onSnapshot={() => { pushRotaSnapshot(rota, 'Restore point (manual)'); }}
-            onRestore={(entry) => {
-              pushRotaSnapshot(rota, 'Before restore');
-              setRota(sanitiseRota(entry.rota));
-              rotaBaseline.current = null;
-              setShowRotaRestore(false);
-            }} />
-        )}
-        <RotaPage users={users} rota={rota} setRota={setRota} holidays={holidays} upgrades={upgrades} swapRequests={swapRequests} setSwapRequests={setSwapRequests} toil={toil} isManager={isManager} UK_BANK_HOLIDAYS={UK_BANK_HOLIDAYS} generateRota={generateRota} generateICalFeed={generateICalFeed} downloadIcal={downloadIcal} onCallGapLog={onCallGapLog} setOnCallGapLog={setOnCallGapLog} /></>;
+      case 'rota':       return <RotaPage users={users} rota={rota} setRota={setRota} holidays={holidays} upgrades={upgrades} swapRequests={swapRequests} setSwapRequests={setSwapRequests} toil={toil} isManager={isManager} UK_BANK_HOLIDAYS={UK_BANK_HOLIDAYS} generateRota={generateRota} generateICalFeed={generateICalFeed} downloadIcal={downloadIcal} onCallGapLog={onCallGapLog} setOnCallGapLog={setOnCallGapLog}
+        onEditingToggle={on => { if (isManager) saveRotaPoint(on ? 'restore' : 'version', on ? 'Before editing' : 'After editing'); }} />;
+      case 'rotaversions': return isManager
+        ? <RotaVersionsPage files={rotaFiles} folderName={getSyncStatus().threeDX.folder} connected={getSyncStatus().threeDX.mode === 'folder'} rota={rota}
+            onRefresh={refreshRotaFiles}
+            onSave={(label) => saveRotaPoint('version', label || 'Manual version', true)}
+            onRestore={restoreRotaFile}
+            onDelete={async (name) => { await deleteRotaFile(name); refreshRotaFiles(); }} />
+        : <Alert type="warning">⚠ Restricted to the manager.</Alert>;
       case 'incidents':  return <Incidents {...props} timesheets={timesheets} setTimesheets={setTimesheets} UK_BANK_HOLIDAYS={UK_BANK_HOLIDAYS} addLog={addLog} initialFilter={incidentsPrefilter} onConsumeInitialFilter={() => setIncidentsPrefilter(null)} />;
       case 'timesheets': return <Timesheets {...props} />;
       case 'timekeeping': return <TimeKeeping users={users} holidays={holidays} currentUser={currentUser} isManager={isManager} bankHolidays={UK_BANK_HOLIDAYS} toil={toil} timekeeping={timekeeping} setTimekeeping={setTimekeeping} driveToken={driveToken} rota={rota} />;
@@ -5902,7 +5888,6 @@ export default function App() {
                       if (has(data.whatsappChats)) { const wc = data.whatsappChats; setWhatsappChats(wc?.chats ?? (Array.isArray(wc) ? wc : [])); }
                       if (has(data.permissions))   setPermissions(data.permissions);
                       if (has(data.permTemplates)) setPermTemplates(data.permTemplates);
-                      if (Array.isArray(data.rotaHistory)) setRotaHistory(data.rotaHistory);
                       setLastSync(new Date());
                     } catch(e) { console.warn('Refresh failed:', e); }
                     finally { setSyncing(false); }
