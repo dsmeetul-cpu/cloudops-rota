@@ -11,6 +11,7 @@ import {
   testThreeDXConnection,
   pickSyncFolder, restoreSyncFolder, disconnectSyncFolder, supportsSyncFolder,
   runFileLifecycleTest, sendSyncPing, setEchoResponder, echoResponderOn,
+  setTimekeepingIdentity, ensureTimekeepingFolders,
   listRotaFiles, readRotaFile, deleteRotaFile, saveRotaFile, ROTA_DIR, ROTA_KEEP,
 } from './hooks/useGoogleDrive';
 import {
@@ -978,6 +979,13 @@ function StorageAdminPage({ currentUser, driveToken }) {
         {msg && <pre style={{ whiteSpace:'pre-wrap', fontFamily:'DM Mono, monospace', fontSize:11, marginTop:14, padding:10, borderRadius:8, background:'rgba(255,255,255,0.05)' }}>{msg}</pre>}
       </div>
       <div className="card" style={{ padding: 18, maxWidth: 640, marginTop: 14 }}>
+        <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 4 }}>🛡 Time Keeping protection</div>
+        <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 14, lineHeight: 1.6 }}>
+          Engineers can only add check-ins to their own inbox folder; only this app (signed in as you) writes the master file. Set these 3D Drive permissions on the shared folder:<br />
+          • <b>Timekeeping_Secure</b> — you: edit · engineers: <b>view only</b><br />
+          • <b>Timekeeping_Inbox / &lt;engineer ID&gt;</b> — that engineer: <b>edit</b> · everyone else: view (or no access)<br />
+          • After the first run, the old <b>timekeeping.json</b> in the main folder is moved into Timekeeping_Secure and removed.
+        </div>
         <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 4 }}>🔐 Pay Config encryption</div>
         <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
           payconfig.json, toil.json and timekeeping.json are stored as scrambled (AES-256) text in the 3D Drive folder. The app decrypts it automatically for everyone — no passphrase needed.
@@ -5152,6 +5160,10 @@ export default function App() {
   useEffect(() => { save('logbook', logbook); },           [logbook]);
   useEffect(() => { save('documents', documents); },       [documents]);
   useEffect(() => { save('timekeeping', timekeeping); },   [timekeeping]);
+  // Tamper-resistant time keeping: tell the storage layer who is signed in, and (manager) make sure
+  // every engineer's check-in inbox folder exists.
+  useEffect(() => { setTimekeepingIdentity(currentUser, isManager); }, [currentUser, isManager]);
+  useEffect(() => { if (isManager && driveReady) ensureTimekeepingFolders((users || []).map(u => u.id)).catch(e => console.warn('timekeeping folders:', e.message)); }, [isManager, driveReady, users]);
   useEffect(() => { save('announcements', announcements); }, [announcements]);
   useEffect(() => { save('handoverNotes', handoverNotes); }, [handoverNotes]);
   useEffect(() => { save('calendarEvents', calendarEvents); }, [calendarEvents]);
