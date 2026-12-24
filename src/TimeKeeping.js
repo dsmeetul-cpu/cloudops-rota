@@ -4,7 +4,7 @@
 // (Dashboard, Heat Map, Alerts, Log + Excel export), holidays prop, unconfirm
 
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { driveWrite, driveRead } from './hooks/useGoogleDrive';
+import { driveWrite, driveRead, getTkFlags, clearTkFlags } from './hooks/useGoogleDrive';
 import { MyTimeIssues, TimeIssuesPanel } from './TimeIssues';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -366,6 +366,33 @@ function FormGroup({ label, children, hint }) {
     </div>
   );
 }
+// Manager-only: check-ins that looked wrong when they were sealed into the master file
+// (an engineer trying to change a locked entry, or a check-in that arrived long after its claimed time).
+function IntegrityBanner({ users }) {
+  const [flags, setFlags] = useState([]);
+  useEffect(() => {
+    let stop = false;
+    const load = () => getTkFlags().then(f => { if (!stop) setFlags(f || []); }).catch(() => {});
+    load(); const t = setInterval(load, 30000);
+    return () => { stop = true; clearInterval(t); };
+  }, []);
+  if (!flags.length) return null;
+  const nameOf = id => (users || []).find(u => u.id === id)?.name || id;
+  return (
+    <div style={{ background: 'rgba(245,158,11,0.08)', border: '1px solid rgba(245,158,11,0.35)', borderRadius: 12, padding: '12px 16px', marginBottom: 16 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+        <strong style={{ fontSize: 13, color: '#fcd34d' }}>🛡 {flags.length} check-in{flags.length !== 1 ? 's' : ''} need a look</strong>
+        <button className="btn btn-secondary btn-sm" onClick={() => clearTkFlags().then(() => setFlags([])).catch(() => {})}>Dismiss all</button>
+      </div>
+      <div style={{ marginTop: 6, maxHeight: 150, overflowY: 'auto', fontSize: 12, color: 'var(--text-secondary)' }}>
+        {flags.slice(-30).reverse().map(f => (
+          <div key={f.id} style={{ padding: '3px 0' }}><b>{nameOf(f.uid)}</b> · {f.detail}</div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function PageHeader({ title, sub, actions }) {
   return (
     <div className="page-header">
@@ -2415,6 +2442,7 @@ export default function TimeKeeping({
           </>
         }
       />
+      <IntegrityBanner users={users} />
 
       {/* ── Enhanced Stat Cards ── */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: 12, marginBottom: 20 }}>
