@@ -93,7 +93,7 @@ const GOOGLE_FOR_DATA = false;
 // it does NOT stop someone who digs the key out of the app's published code.
 // Set REACT_APP_PAYCONFIG_KEY at build time to use your own key (changing it later
 // makes the existing file unreadable — decrypt/re-save first).
-const ENCRYPTED_KEYS = new Set(['payconfig', 'toil', 'timekeeping']);
+const ENCRYPTED_KEYS = new Set(['payconfig', 'toil']);
 const ENC_PASS = (typeof process !== 'undefined' && process.env && process.env.REACT_APP_PAYCONFIG_KEY) || 'cloudops-rota|payconfig|v1|7f3c9a1e5b2d48c6';
 export const isEncryptedUnlocked = () => true;
 const isEnvelope = v => !!v && typeof v === 'object' && v.__enc === 1 && typeof v.data === 'string';
@@ -844,6 +844,7 @@ async function googleTracked(fn) {
 // ═══ Public API (same names/signatures App.js already uses) ═════════════════
 
 export async function driveWrite(token, key, data, opts = {}) {
+  if (key === 'timekeeping' && usesTdx(key)) { await tkWrite(data); noteOwnWrite(key); return {}; }   // tamper-resistant path
   if (ENCRYPTED_KEYS.has(key)) data = await encryptEnvelope(data);   // throws while locked — never writes plain text
   if (!usesTdx(key)) {
     if (!GOOGLE_FOR_DATA && !GOOGLE_ONLY_KEYS.has(key)) throw new Error('The 3D Drive folder is not connected — nothing was saved. Reconnect the folder and try again.');
@@ -894,6 +895,7 @@ const googleTime = (key) => Date.parse(fileMeta[key]?.modifiedTime || '') || 0;
 // and written back over newer data. If one side is behind it is brought up to date.
 export async function driveRead(token, key) { return decodeIfEnc(key, await driveReadRaw(token, key)); }
 async function driveReadRaw(token, key) {
+  if (key === 'timekeeping' && usesTdx(key)) return tkRead();                 // tamper-resistant path
   if (!usesTdx(key)) return (GOOGLE_FOR_DATA || GOOGLE_ONLY_KEYS.has(key)) ? googleRead(token, key) : null;
   if (!GOOGLE_FOR_DATA) return tdxReadRaw(key, false);                 // folder only
   if (STORAGE_MODE !== 'newest') {
@@ -980,6 +982,8 @@ async function googleFetchKeys(token, keys) {
 
 export async function loadAllFromDrive(token, defaults) {
   const r = await loadAllRaw(token, defaults);
+  if (tdxEnabled()) { try { r.timekeeping = await tkRead(); } catch (e) { console.warn('timekeeping load failed:', e.message); } }
+  else if (isEnvelope(r.timekeeping)) r.timekeeping = defaults.timekeeping ?? {};
   for (const k of ENCRYPTED_KEYS) {
     try {
       const wasPlain = r[k] != null && !isEnvelope(r[k]) && typeof r[k] === 'object';
@@ -1096,7 +1100,8 @@ export function subscribeToChanges(token, { keys, onChange, intervalMs } = {}) {
       else if (GOOGLE_FOR_DATA) times = await googleListMeta(token);
       else { busy = false; return; }
       for (const key of watch) {
-        const mt = (useT && !GOOGLE_ONLY_KEYS.has(key)) ? times[key] : (useT ? undefined : times[key]);
+        let mt = (useT && !GOOGLE_ONLY_KEYS.has(key)) ? times[key] : (useT ? undefined : times[key]);
+        if (key === 'timekeeping' && useT && LOCAL.dir) mt = await tkFingerprint().catch(() => mt);
         if (!mt) continue;
         if (seen[key] === undefined) { seen[key] = mt; continue; }       // first look = baseline
         if (mt === seen[key]) continue;
@@ -1366,4 +1371,249 @@ export async function saveRotaFile({ kind, by, label, rota, force }) {
   const all = await listRotaFiles();
   for (const old of all.slice(ROTA_KEEP)) { try { await deleteRotaFile(old.name); pruned++; } catch (_) {} }
   return { name, pruned };
+}
+
+
+// ═══ Tamper-resistant Time Keeping ═══════════════════════════════════════════
+// Engineers can only ADD check-in "events" to their own inbox folder; they never write the
+// master file. Only the manager's app writes the master (Timekeeping_Secure/timekeeping.json):
+// it "seals" the events into it, applying strict rules (an engineer can create an entry, add a
+// check-out, or add/resubmit a late reason — nothing else; approvals and edits are manager-only).
+//
+//   CRO_ROTA/Timekeeping_Secure/            manager: edit   · engineers: VIEW only
+//   CRO_ROTA/Timekeeping_Inbox/<USER ID>/   that engineer: edit · everyone else: view / none
+//
+// Folder permissions give identity (whose inbox a file is in); the rules give integrity.
+const TK_SECURE = 'Timekeeping_Secure', TK_INBOX = 'Timekeeping_Inbox';
+const TK_MASTER = 'timekeeping.json', TK_SEAL = 'timekeeping_seal.json';
+const TK_KEEP_MS = 14 * 24 * 3600 * 1000;      // sealed event files are deleted after 14 days
+const TK_DELAY_MS = 15 * 60 * 1000;            // flag check-ins that reach the manager >15 min after their claimed time
+let TK_ID = { userId: null, isManager: false };
+export function setTimekeepingIdentity(userId, isManager) { TK_ID = { userId: userId || null, isManager: !!isManager }; }
+
+const tkCache = new Map();                     // path|mtime|size -> decoded object
+async function tkSub(parent, name, create) {
+  try { return await parent.getDirectoryHandle(name, { create }); }
+  catch (e) { if (!create && (e.name === 'NotFoundError' || e.name === 'NotAllowedError')) return null; throw e; }
+}
+async function tkReadFile(dir, name, label) {
+  let f;
+  try { f = await (await dir.getFileHandle(name)).getFile(); } catch (e) { if (e.name === 'NotFoundError') return null; throw e; }
+  if (!f.size) return null;                                          // sync client still writing it
+  const ck = `${label}/${name}|${f.lastModified}|${f.size}`;
+  if (tkCache.has(ck)) return tkCache.get(ck);
+  let obj; try { obj = JSON.parse(await f.text()); } catch (_) { return null; }
+  if (isEnvelope(obj)) obj = await decryptEnvelope(obj);
+  if (tkCache.size > 800) tkCache.clear();
+  tkCache.set(ck, obj); return obj;
+}
+async function tkWriteFile(dir, name, obj) {
+  const fh = await dir.getFileHandle(name, { create: true });
+  const w = await fh.createWritable(); await w.write(JSON.stringify(await encryptEnvelope(obj))); await w.close();
+}
+let tkChain = Promise.resolve();
+const tkSerial = fn => { const run = tkChain.then(fn, fn); tkChain = run.catch(() => {}); return run; };
+const tkStable = o => JSON.stringify(o, (k, v) => (v && typeof v === 'object' && !Array.isArray(v)) ? Object.keys(v).sort().reduce((a, x) => { a[x] = v[x]; return a; }, {}) : v);
+
+const asArray = (uid, v) => Array.isArray(v) ? v
+  : (v && typeof v === 'object') ? Object.entries(v).map(([date, e]) => ({ id: e.id || `ck-${uid}-${date}`, date, ...e })) : [];
+
+// What an engineer's event may change on an entry that already exists.
+function tkApply(m, e) {
+  const FORCE = { confirmedByManager: false, confirmedAt: null, managerConfirmedNotification: false };
+  if (!m) {
+    const x = { ...e, ...FORCE };
+    if ('lateReasonApproved' in x) x.lateReasonApproved = null;
+    if ('lateReasonRejectedNote' in x) x.lateReasonRejectedNote = '';
+    return x;
+  }
+  const r = { ...m };
+  if (e.checkOut && !m.checkOut) { r.checkOut = e.checkOut; if (e.checkOutDevice) r.checkOutDevice = e.checkOutDevice; }
+  if (m.lateReasonApproved !== true && typeof e.lateReason === 'string' && e.lateReason !== m.lateReason) {
+    r.lateReason = e.lateReason; r.lateNotifiedManager = !!e.lateNotifiedManager;
+    if (m.lateReasonApproved === false) { r.lateReasonApproved = null; r.lateReasonRejectedNote = ''; }
+  }
+  if (!m.confirmedByManager && typeof e.notes === 'string' && e.notes !== m.notes) r.notes = e.notes;
+  return r;
+}
+
+async function tkLoad() {
+  if (!LOCAL.dir) throw new Error('3D Drive folder not connected');
+  const secure = await tkSub(LOCAL.dir, TK_SECURE, false);
+  let master = null, legacy = false, masterReadable = true;
+  if (secure) { try { master = await tkReadFile(secure, TK_MASTER, 'secure'); } catch (_) { masterReadable = false; } }
+  if (master == null && masterReadable) {
+    try { const old = await tkReadFile(LOCAL.dir, TK_MASTER, 'root'); if (old) { master = old; legacy = true; } } catch (_) {}
+  }
+  let seal = null;
+  if (secure) { try { seal = await tkReadFile(secure, TK_SEAL, 'secure'); } catch (_) {} }
+  seal = seal && typeof seal === 'object' ? seal : {};
+  seal.files = seal.files || {}; seal.flags = Array.isArray(seal.flags) ? seal.flags : [];
+  const events = [];
+  const inbox = await tkSub(LOCAL.dir, TK_INBOX, false);
+  if (inbox) {
+    for await (const [uid, h] of inbox.entries()) {
+      if (h.kind !== 'directory') continue;
+      try {
+        for await (const [name, fh] of h.entries()) {
+          if (fh.kind !== 'file' || !name.endsWith('.json')) continue;
+          const key = `${uid}/${name}`;
+          if (seal.files[key]) continue;                              // already sealed
+          let ev = null; try { ev = await tkReadFile(h, name, 'inbox/' + uid); } catch (_) {}
+          if (ev && ev.entry && ev.entry.id) events.push({ key, uid, name, at: ev.at || '', entry: ev.entry });
+        }
+      } catch (_) { /* a folder this person has no access to */ }
+    }
+  }
+  events.sort((a, b) => (a.at || '').localeCompare(b.at || '') || a.key.localeCompare(b.key));
+  return { master: master && typeof master === 'object' ? master : {}, legacy, masterReadable, seal, events, secure };
+}
+function tkBuildView(snap, flags) {
+  const view = {}; Object.keys(snap.master).forEach(uid => { view[uid] = asArray(uid, snap.master[uid]).map(e => ({ ...e })); });
+  const nowIso = new Date().toISOString();
+  snap.events.forEach(ev => {
+    const arr = (view[ev.uid] = view[ev.uid] || []);
+    const i = arr.findIndex(x => x.id === ev.entry.id);
+    const next = tkApply(i >= 0 ? arr[i] : null, ev.entry);
+    if (i >= 0) {
+      const changedLocked = ['checkIn', 'date', 'status'].filter(f => ev.entry[f] !== undefined && tkStable(ev.entry[f]) !== tkStable(arr[i][f]));
+      if (changedLocked.length && flags) flags.push({ id: `${ev.key}|edit`, uid: ev.uid, entryId: ev.entry.id, kind: 'ignored-edit', detail: `Tried to change ${changedLocked.join(', ')} on an existing entry — ignored`, at: nowIso });
+      arr[i] = next;
+    } else {
+      arr.push(next);
+      const claimed = Date.parse(ev.at || ''); 
+      if (flags && claimed && Date.now() - claimed > TK_DELAY_MS) flags.push({ id: `${ev.key}|delay`, uid: ev.uid, entryId: ev.entry.id, kind: 'delayed', detail: `Check-in claims ${ev.at} but only reached the manager ${Math.round((Date.now() - claimed) / 60000)} min later (offline, or a wrong PC clock)`, at: nowIso });
+    }
+  });
+  Object.keys(view).forEach(uid => view[uid].sort((a, b) => (b.date || '').localeCompare(a.date || '')));
+  return view;
+}
+
+let tkLastSealAt = 0, tkLastViewIds = new Set(), tkLastViewEvents = new Set();
+const idsOf = view => { const s = new Set(); Object.values(view).forEach(a => (a || []).forEach(e => e && s.add(e.id))); return s; };
+
+// Everyone: master + any unsealed events. Manager: also seals them into the master (throttled).
+async function tkRead() {
+  return tkSerial(async () => {
+    const snap = await tkLoad();
+    const flags = [];
+    const view = tkBuildView(snap, flags);
+    if (TK_ID.isManager && LOCAL.dir) {
+      const need = snap.events.length > 0 || snap.legacy || !snap.secure
+        || Object.values(snap.seal.files).some(t => Date.parse(t) < Date.now() - TK_KEEP_MS);
+      if (need && Date.now() - tkLastSealAt > 8000) {
+        tkLastSealAt = Date.now();
+        try { await tkSeal(snap, view, flags); } catch (e) { console.warn('timekeeping seal failed:', e.message); }
+      }
+    }
+    tkLastViewIds = idsOf(view); tkLastViewEvents = new Set(snap.events.map(e => e.key));
+    return view;
+  });
+}
+async function tkSeal(snap, view, flags) {
+  const secure = await tkSub(LOCAL.dir, TK_SECURE, true);
+  if (snap.legacy || !snap.secure) {                                   // one-off move out of the shared root folder
+    await tkWriteFile(secure, 'timekeeping_legacy_backup.json', snap.master);
+  }
+  await tkWriteFile(secure, TK_MASTER, view);
+  const now = new Date().toISOString();
+  snap.events.forEach(ev => { snap.seal.files[ev.key] = now; });
+  const have = new Set(snap.seal.flags.map(f => f.id));
+  flags.forEach(f => { if (!have.has(f.id)) snap.seal.flags.push(f); });
+  snap.seal.flags = snap.seal.flags.slice(-300);
+  // delete old sealed event files
+  const inbox = await tkSub(LOCAL.dir, TK_INBOX, false);
+  for (const [key, t] of Object.entries(snap.seal.files)) {
+    if (Date.parse(t) >= Date.now() - TK_KEEP_MS) continue;
+    const [uid, name] = key.split('/');
+    try { const d = inbox && await tkSub(inbox, uid, false); if (d) await d.removeEntry(name); } catch (_) {}
+    delete snap.seal.files[key];
+  }
+  await tkWriteFile(secure, TK_SEAL, snap.seal);
+  if (snap.legacy) {                                                    // remove the engineer-writable copy once the secure one reads back
+    try {
+      const back = await tkReadFile(secure, TK_MASTER, 'secure');
+      if (back && tkStable(back) === tkStable(view)) await LOCAL.dir.removeEntry(TK_MASTER);
+    } catch (_) {}
+  }
+}
+
+async function tkWrite(data) {
+  if (!LOCAL.dir) throw new Error('The 3D Drive folder is not connected — nothing was saved.');
+  return tkSerial(async () => {
+    if (TK_ID.isManager) {
+      const snap = await tkLoad();
+      const secure = await tkSub(LOCAL.dir, TK_SECURE, true);
+      const out = {};
+      const uids = new Set([...Object.keys(data || {}), ...Object.keys(snap.master)]);
+      uids.forEach(uid => {
+        const mine = asArray(uid, (data || {})[uid]);
+        const inData = new Set(mine.map(e => e.id));
+        // keep master entries the manager's screen has never seen (they arrived after its last read)
+        const unseen = asArray(uid, snap.master[uid]).filter(e => !inData.has(e.id) && !tkLastViewIds.has(e.id));
+        out[uid] = [...mine, ...unseen].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+      });
+      await tkWriteFile(secure, TK_MASTER, out);
+      // everything the manager could see is now part of the master: mark those events sealed
+      const now = new Date().toISOString();
+      snap.events.forEach(ev => { if (tkLastViewEvents.has(ev.key)) snap.seal.files[ev.key] = now; });
+      await tkWriteFile(secure, TK_SEAL, snap.seal);
+      return;
+    }
+    const uid = TK_ID.userId;
+    if (!uid) throw new Error('Not signed in.');
+    const own = asArray(uid, (data || {})[uid]);
+    if (!own.length) return;
+    const snap = await tkLoad();
+    const view = tkBuildView(snap, null);
+    const cur = new Map((view[uid] || []).map(e => [e.id, e]));
+    const inbox = await tkSub(LOCAL.dir, TK_INBOX, false);
+    const mine = inbox && await tkSub(inbox, uid, false);
+    for (const e of own) {
+      if (!e || !e.id) continue;
+      const have = cur.get(e.id);
+      const result = tkApply(have || null, e);
+      if (have && tkStable(result) === tkStable(have)) continue;          // nothing the rules would accept
+      const sig = tkStable(e);
+      if (tkSent.has(sig)) continue;
+      if (!mine) throw new Error('Your check-in folder does not exist yet — ask the manager to open the app once so it is created.');
+      const name = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}.json`;
+      await tkWriteFile(mine, name, { v: 1, at: new Date().toISOString(), entry: e });
+      tkSent.add(sig);
+    }
+  });
+}
+const tkSent = new Set();
+
+async function tkFingerprint() {
+  const parts = [];
+  const secure = await tkSub(LOCAL.dir, TK_SECURE, false);
+  if (secure) { try { parts.push((await (await secure.getFileHandle(TK_MASTER)).getFile()).lastModified); } catch (_) {} }
+  const inbox = await tkSub(LOCAL.dir, TK_INBOX, false);
+  let n = 0, last = '';
+  if (inbox) for await (const [, h] of inbox.entries()) {
+    if (h.kind !== 'directory') continue;
+    try { for await (const [name] of h.entries()) { n++; if (name > last) last = name; } } catch (_) {}
+  }
+  parts.push(n, last);
+  return parts.join('|');
+}
+
+// Manager: create the folders (engineers can't create them under view-only parents).
+export async function ensureTimekeepingFolders(userIds) {
+  if (!LOCAL.dir || !TK_ID.isManager) return;
+  await tkSub(LOCAL.dir, TK_SECURE, true);
+  const inbox = await tkSub(LOCAL.dir, TK_INBOX, true);
+  for (const id of userIds || []) { if (/^[A-Za-z0-9_-]+$/.test(id || '')) await tkSub(inbox, id, true); }
+}
+export async function getTkFlags() {
+  if (!LOCAL.dir || !TK_ID.isManager) return [];
+  const secure = await tkSub(LOCAL.dir, TK_SECURE, false); if (!secure) return [];
+  const seal = await tkReadFile(secure, TK_SEAL, 'secure'); return (seal && seal.flags) || [];
+}
+export async function clearTkFlags() {
+  if (!LOCAL.dir || !TK_ID.isManager) return;
+  const secure = await tkSub(LOCAL.dir, TK_SECURE, false); if (!secure) return;
+  const seal = (await tkReadFile(secure, TK_SEAL, 'secure')) || { files: {}, flags: [] };
+  seal.flags = []; await tkWriteFile(secure, TK_SEAL, seal);
 }
