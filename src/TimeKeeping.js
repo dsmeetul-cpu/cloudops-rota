@@ -4,7 +4,7 @@
 // (Dashboard, Heat Map, Alerts, Log + Excel export), holidays prop, unconfirm
 
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { driveWrite, driveRead, getTkFlags, clearTkFlags } from './hooks/useGoogleDrive';
+import { driveWrite, driveRead, getTkFlags, clearTkFlags, getTkIntegrity, listTkBackups, restoreTkBackup } from './hooks/useGoogleDrive';
 import { MyTimeIssues, TimeIssuesPanel } from './TimeIssues';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -389,6 +389,60 @@ function IntegrityBanner({ users }) {
           <div key={f.id} style={{ padding: '3px 0' }}><b>{nameOf(f.uid)}</b> · {f.detail}</div>
         ))}
       </div>
+    </div>
+  );
+}
+
+function IntegrityAlarm({ isManager }) {
+  const [st, setSt] = useState({ ok: true, detail: '' });
+  const [open, setOpen] = useState(false);
+  const [list, setList] = useState([]);
+  const [busy, setBusy] = useState('');
+  useEffect(() => {
+    const t = () => setSt(getTkIntegrity());
+    t(); const i = setInterval(t, 10000);
+    return () => clearInterval(i);
+  }, []);
+  useEffect(() => {
+    if (!isManager || !(open || !st.ok)) return;
+    listTkBackups().then(setList).catch(() => {});
+  }, [isManager, open, st.ok]);
+  const restore = async name => {
+    if (!window.confirm(`Restore Time Keeping from the backup ${name}?\n\nThe current file is backed up first. Check-ins from the last 14 days are re-applied on top.`)) return;
+    setBusy(name);
+    try { await restoreTkBackup(name); setOpen(false); window.alert('Restored. The page will reload.'); window.location.reload(); }
+    catch (e) { window.alert('Restore failed: ' + e.message); }
+    setBusy('');
+  };
+  if (!st.ok && !isManager) {
+    return (
+      <div style={{ background: 'rgba(239,68,68,0.08)', border: '1px solid rgba(239,68,68,0.35)', borderRadius: 12, padding: '12px 16px', marginBottom: 16, fontSize: 13, color: '#fca5a5' }}>
+        ⚠ Time Keeping data needs checking by the manager. Your check-ins are still being recorded.
+      </div>
+    );
+  }
+  if (!isManager) return null;
+  return (
+    <div style={{ marginBottom: 16 }}>
+      {!st.ok && (
+        <div style={{ background: 'rgba(239,68,68,0.08)', border: '1px solid rgba(239,68,68,0.4)', borderRadius: 12, padding: '12px 16px', marginBottom: 8 }}>
+          <strong style={{ fontSize: 13, color: '#fca5a5' }}>🚨 {st.detail} Restore a daily backup below if this was not you.</strong>
+        </div>
+      )}
+      <div style={{ textAlign: 'right' }}>
+        <button className="btn btn-secondary btn-sm" onClick={() => setOpen(o => !o)}>{open || !st.ok ? '🗄 Daily backups' : '🗄 Restore from a daily backup'}</button>
+      </div>
+      {(open || !st.ok) && (
+        <div style={{ marginTop: 8, border: '1px solid var(--border)', borderRadius: 12, padding: '10px 14px', fontSize: 12 }}>
+          {!list.length && <div style={{ color: 'var(--text-secondary)' }}>No backups yet. One is made automatically each day the manager opens the app.</div>}
+          {list.map(b => (
+            <div key={b.name} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '4px 0' }}>
+              <span>{b.date}</span>
+              <button className="btn btn-secondary btn-sm" disabled={!!busy} onClick={() => restore(b.name)}>{busy === b.name ? 'Restoring…' : 'Restore'}</button>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -1735,6 +1789,8 @@ export default function TimeKeeping({
           actions={<DriveStatus token={driveToken} saving={isSaving} />}
         />
 
+        <IntegrityAlarm isManager={false} />
+
         {/* Today card */}
         <div className="card mb-16" style={{
           borderLeft: `4px solid ${amCheckedOut ? '#10b981' : amCheckedIn ? '#f59e0b' : 'var(--border)'}`,
@@ -2443,6 +2499,7 @@ export default function TimeKeeping({
         }
       />
       <IntegrityBanner users={users} />
+      <IntegrityAlarm isManager />
 
       {/* ── Enhanced Stat Cards ── */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: 12, marginBottom: 20 }}>
