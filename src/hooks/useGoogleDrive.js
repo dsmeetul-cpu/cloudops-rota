@@ -1437,6 +1437,64 @@ function tkApply(m, e) {
   return r;
 }
 
+// ── Tamper alarm + daily backups ────────────────────────────────────────────
+// Every time the manager's app writes the master it records a SHA-256 fingerprint in the seal file.
+// Readers compare; if the master no longer matches for 2+ minutes (to allow for sync lag), an alarm
+// is raised. Known-good copies (only ever made from data the manager's app produced) are kept as
+// daily backups in Timekeeping_Secure/Backups (newest TK_BACKUPS kept).
+const TK_BACKUPS = 30, TK_MISMATCH_MS = 120000;
+let tkIntegrity = { ok: true, detail: '' }, tkMismatchSince = 0, tkLastBackupAt = 0;
+export const getTkIntegrity = () => ({ ...tkIntegrity });
+async function tkSha(obj) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(tkStable(obj)));
+  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+async function tkCheckIntegrity(masterFromSecure, seal, secureExists) {
+  if (!secureExists || !seal || !seal.masterHash) { tkMismatchSince = 0; tkIntegrity = { ok: true, detail: '' }; return; }
+  let bad = '';
+  if (masterFromSecure == null) bad = 'The Time Keeping master file is missing or unreadable.';
+  else { const h = await tkSha(masterFromSecure); if (h !== seal.masterHash && h !== seal.prevHash) bad = 'The Time Keeping master file was changed outside the app.'; }
+  if (!bad) { tkMismatchSince = 0; tkIntegrity = { ok: true, detail: '' }; return; }
+  if (!tkMismatchSince) tkMismatchSince = Date.now();
+  if (Date.now() - tkMismatchSince > TK_MISMATCH_MS) tkIntegrity = { ok: false, detail: bad };
+}
+async function tkBackup(secure, obj, force) {
+  try {
+    const dir = await tkSub(secure, 'Backups', true);
+    const name = `tk_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.json`;
+    let exists = true; try { await dir.getFileHandle(name); } catch (_) { exists = false; }
+    if (exists && !force && Date.now() - tkLastBackupAt < 600000) return;
+    await tkWriteFile(dir, name, obj); tkLastBackupAt = Date.now();
+    const names = []; for await (const [n, h] of dir.entries()) { if (h.kind === 'file' && /^tk_\d{8}\.json$/.test(n)) names.push(n); }
+    names.sort().reverse();
+    for (const old of names.slice(TK_BACKUPS)) { try { await dir.removeEntry(old); } catch (_) {} }
+  } catch (e) { console.warn('timekeeping backup failed:', e.message); }
+}
+export async function listTkBackups() {
+  if (!LOCAL.dir) return [];
+  const secure = await tkSub(LOCAL.dir, TK_SECURE, false); const dir = secure && await tkSub(secure, 'Backups', false);
+  if (!dir) return [];
+  const out = []; for await (const [n, h] of dir.entries()) { if (h.kind === 'file' && /^tk_\d{8}\.json$/.test(n)) out.push(n); }
+  return out.sort().reverse().map(n => ({ name: n, date: `${n.slice(3, 7)}-${n.slice(7, 9)}-${n.slice(9, 11)}` }));
+}
+// Manager: put a backup back as the master. Event files from the last 14 days are re-applied on top.
+export async function restoreTkBackup(name) {
+  if (!LOCAL.dir || !TK_ID.isManager) throw new Error('Only the manager can restore a backup.');
+  if (!/^tk_\d{8}\.json$/.test(name)) throw new Error('Bad backup name.');
+  return tkSerial(async () => {
+    const secure = await tkSub(LOCAL.dir, TK_SECURE, true);
+    const dir = await tkSub(secure, 'Backups', false); if (!dir) throw new Error('No backups folder.');
+    const obj = await tkReadFile(dir, name, 'backup'); if (!obj || typeof obj !== 'object') throw new Error('That backup could not be read.');
+    await tkBackup(secure, await tkReadFile(secure, TK_MASTER, 'secure').catch(() => null) || {}, false);
+    await tkWriteFile(secure, TK_MASTER, obj);
+    const seal = (await tkReadFile(secure, TK_SEAL, 'secure').catch(() => null)) || { files: {}, flags: [] };
+    seal.prevHash = seal.masterHash || null; seal.masterHash = await tkSha(obj); seal.files = {};
+    await tkWriteFile(secure, TK_SEAL, seal);
+    tkMismatchSince = 0; tkIntegrity = { ok: true, detail: '' }; tkCache.clear(); tkLastViewIds = new Set(); tkLastViewEvents = new Set();
+    return { users: Object.keys(obj).length };
+  });
+}
+
 async function tkLoad() {
   if (!LOCAL.dir) throw new Error('3D Drive folder not connected');
   const secure = await tkSub(LOCAL.dir, TK_SECURE, false);
@@ -1449,6 +1507,7 @@ async function tkLoad() {
   if (secure) { try { seal = await tkReadFile(secure, TK_SEAL, 'secure'); } catch (_) {} }
   seal = seal && typeof seal === 'object' ? seal : {};
   seal.files = seal.files || {}; seal.flags = Array.isArray(seal.flags) ? seal.flags : [];
+  try { await tkCheckIntegrity(legacy ? null : master, seal, !!secure && !legacy); } catch (_) {}
   const events = [];
   const inbox = await tkSub(LOCAL.dir, TK_INBOX, false);
   if (inbox) {
@@ -1516,6 +1575,8 @@ async function tkSeal(snap, view, flags) {
     await tkWriteFile(secure, 'timekeeping_legacy_backup.json', snap.master);
   }
   await tkWriteFile(secure, TK_MASTER, view);
+  snap.seal.prevHash = snap.seal.masterHash || null; snap.seal.masterHash = await tkSha(view);
+  tkBackup(secure, view, false);
   const now = new Date().toISOString();
   snap.events.forEach(ev => { snap.seal.files[ev.key] = now; });
   const have = new Set(snap.seal.flags.map(f => f.id));
@@ -1554,6 +1615,8 @@ async function tkWrite(data) {
         out[uid] = [...mine, ...unseen].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
       });
       await tkWriteFile(secure, TK_MASTER, out);
+      snap.seal.prevHash = snap.seal.masterHash || null; snap.seal.masterHash = await tkSha(out);
+      tkBackup(secure, out, false);
       // everything the manager could see is now part of the master: mark those events sealed
       const now = new Date().toISOString();
       snap.events.forEach(ev => { if (tkLastViewEvents.has(ev.key)) snap.seal.files[ev.key] = now; });
