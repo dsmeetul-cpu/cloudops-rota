@@ -78,8 +78,14 @@ const FILES = {
   // is connected this file is read/written in the folder and no longer saved to
   // Google. (Same filename as the old Google copy, so it is seeded from it once.)
   profilePics:  'profile_pictures.json',
+  // Activity / sign-in log (manager-only in the app, encrypted, folder-only) and the
+  // manager's two-factor secret (encrypted, folder-only). Both are read on demand,
+  // never as part of the start-up bulk load.
+  eventsLog:    'events_log.json',
+  security:     'security.json',
 };
-const FOLDER_ONLY_KEYS = new Set(['profilePics']);
+const FOLDER_ONLY_KEYS = new Set(['profilePics', 'eventsLog', 'security']);
+const LAZY_KEYS = new Set(['eventsLog', 'security']);
 // Google is used for LOGIN ONLY (the users list, the password registry and Google sign-in).
 // All other data lives in the 3D Drive folder and is never written to / read from Google.
 // (Set to true to bring back the old Google backup behaviour.)
@@ -93,7 +99,7 @@ const GOOGLE_FOR_DATA = false;
 // it does NOT stop someone who digs the key out of the app's published code.
 // Set REACT_APP_PAYCONFIG_KEY at build time to use your own key (changing it later
 // makes the existing file unreadable — decrypt/re-save first).
-const ENCRYPTED_KEYS = new Set(['payconfig', 'toil']);
+const ENCRYPTED_KEYS = new Set(['payconfig', 'toil', 'eventsLog', 'security']);
 const ENC_PASS = (typeof process !== 'undefined' && process.env && process.env.REACT_APP_PAYCONFIG_KEY) || 'cloudops-rota|payconfig|v1|7f3c9a1e5b2d48c6';
 export const isEncryptedUnlocked = () => true;
 const isEnvelope = v => !!v && typeof v === 'object' && v.__enc === 1 && typeof v.data === 'string';
@@ -998,7 +1004,7 @@ async function loadAllRaw(token, defaults) {
   if (GOOGLE_FOR_DATA && (!tdxEnabled() || STORAGE_MODE === 'newest')) return loadCompare(token, defaults);
 
   // ── Folder is the main store ──
-  const keys = Object.keys(FILES);
+  const keys = Object.keys(FILES).filter(k => !LAZY_KEYS.has(k));
   const result = {};
   keys.forEach(k => { result[k] = defaults[k] ?? null; });
   let haveList = true;
