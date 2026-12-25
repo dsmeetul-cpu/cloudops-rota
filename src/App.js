@@ -31,7 +31,8 @@ import CalendarPage from './Calendar';
 import Dashboard from './Dashboard';
 import OnCall from './OnCall';
 import Incidents from './Incidents';
-import Logs, { createLogWriter, readLogs, LoginIssuesBreakdown } from './Logs';
+import Logs, { createLogWriter } from './Logs';
+import { verifyTotp, randomSecret, otpauthUri, loadManagerSecret, saveManagerSecret, lockRemainingMs, noteFailedLogin, clearFailedLogins } from './Security';
 import UpgradeDays from './UpgradeDays';
 import Holidays from './Holidays';
 import Payroll from './Payroll';
@@ -1094,32 +1095,27 @@ function LoginScreen({ onLogin, driveToken, onConnectDrive, users, connectingDri
   const [showForgot, setShowForgot] = useState(false);
   const [forgotUid, setForgotUid]   = useState('');
   const [forgotMsg, setForgotMsg]   = useState('');
-  const [showDiag, setShowDiag]     = useState(false);
-  const [diagLogs, setDiagLogs]     = useState(null);
-  const [diagLoading, setDiagLoading] = useState(false);
+  const [enrollSecret, setEnrollSecret] = useState('');   // set while the manager is enrolling an authenticator app
+  const [busy2FA, setBusy2FA]       = useState(false);
   const uidRef = useRef(null);
 
   useEffect(() => {
     if (driveReady && uidRef.current) uidRef.current.focus();
   }, [driveReady]);
 
-  const openDiagnostics = async () => {
-    setShowDiag(true);
-    setDiagLoading(true);
-    const logs = await readLogs(driveToken);
-    setDiagLogs(logs);
-    setDiagLoading(false);
-  };
-
   const handle = () => {
     const id = uid.trim().toUpperCase();
     // Best-effort — logging a failed login should never itself block login.
     const logFailure = (action, detail) => {
-      if (!driveToken) return;
       createLogWriter(driveToken, id, users)({ section: 'auth', level: 'warn', action, detail }).catch(() => {});
     };
 
     if (!id) { setErr('Enter your username.'); return; }
+    const lockMs = lockRemainingMs(id);
+    if (lockMs > 0) {
+      setErr(`Too many incorrect attempts. Try again in ${Math.ceil(lockMs / 60000)} minute(s), or ask your manager.`);
+      return;
+    }
     // Checks driveReady AND the password registry specifically — driveReady
     // covers general data load, but this login flow depends on the registry
     // in particular. Logging in before it's loaded used to silently fall
@@ -1144,25 +1140,48 @@ function LoginScreen({ onLogin, driveToken, onConnectDrive, users, connectingDri
     }
     if (checkPassword(id, pw)) {
       setErr('');
-      if (id === 'MBA47') { setPending2FA(id); setShow2FA(true); }
-      else onLogin(id);
+      if (id === 'MBA47') {
+        // Real two-factor: look up the manager's authenticator secret (encrypted, in the 3D Drive folder).
+        setBusy2FA(true);
+        loadManagerSecret()
+          .then(sec => { setEnrollSecret(sec ? '' : randomSecret()); setPending2FA(id); setShow2FA(true); setTwoFACode(''); })
+          .catch(() => setErr('Could not read the security file from the 3D Drive folder. Reconnect the folder and try again.'))
+          .finally(() => setBusy2FA(false));
+      } else { clearFailedLogins(id); onLogin(id); }
     } else {
-      setErr('Incorrect password. Please try again or use Forgot Password to reset.');
+      noteFailedLogin(id);
+      setErr('Incorrect password. Please try again, or ask your manager to reset it.');
       logFailure('Login failed — incorrect password', '');
     }
   };
 
-  const verify2FA = () => {
-    if (twoFACode.length === 6) { onLogin(pending2FA); }
-    else setErr('Enter the 6-digit code.');
+  const verify2FA = async () => {
+    if (twoFACode.length !== 6) { setErr('Enter the 6-digit code.'); return; }
+    setBusy2FA(true);
+    try {
+      const secret = enrollSecret || await loadManagerSecret();
+      if (!secret) { setErr('No authenticator is set up. Go back and sign in again.'); return; }
+      if (await verifyTotp(secret, twoFACode)) {
+        if (enrollSecret) await saveManagerSecret(enrollSecret);   // first successful code switches 2FA on
+        setErr(''); clearFailedLogins(pending2FA); setEnrollSecret(''); onLogin(pending2FA);
+      } else {
+        noteFailedLogin(pending2FA); setTwoFACode('');
+        setErr('That code is not right. Codes change every 30 seconds — try the next one.');
+        createLogWriter(driveToken, pending2FA, users)({ section: 'auth', level: 'warn', action: 'Login failed — wrong 2FA code', detail: 'Manager account: correct password, wrong authenticator code' }).catch(() => {});
+        if (lockRemainingMs(pending2FA) > 0) { setShow2FA(false); setErr('Too many incorrect attempts. Try again in 15 minutes.'); }
+      }
+    } catch (e) { setErr('Could not check the code: ' + e.message); }
+    finally { setBusy2FA(false); }
   };
 
   const handleForgot = () => {
     const id = forgotUid.trim().toUpperCase();
-    if (!users.find(u => u.id === id)) { setForgotMsg('Username not found. Contact your manager.'); return; }
-    const reg = updatePasswordInRegistry(id, id.toLowerCase());
-    if (driveToken) syncRegistryToDrive(driveToken, reg, users).catch(() => {});
-    setForgotMsg('Password has been reset. Please contact your manager for your new password.');
+    // Passwords are no longer reset automatically: anyone typing a colleague's (or the manager's)
+    // username could have taken over the account. The request is logged and the manager resets it.
+    if (users.find(u => u.id === id)) {
+      createLogWriter(driveToken, id, users)({ section: 'auth', level: 'warn', action: 'Password reset requested', detail: 'Asked via Forgot Password — manager to reset' }).catch(() => {});
+    }
+    setForgotMsg('Your request has been sent. Please contact your manager, who will reset your password for you.');
   };
 
   if (showForgot) return (
@@ -1175,13 +1194,13 @@ function LoginScreen({ onLogin, driveToken, onConnectDrive, users, connectingDri
         </div>
         {forgotMsg
           ? <Alert type="success">✅ {forgotMsg}</Alert>
-          : <Alert type="info">ℹ Enter your username and your password will be reset. Contact your manager to receive the new one.</Alert>}
+          : <Alert type="info">ℹ Enter your username to ask your manager to reset your password.</Alert>}
         <FormGroup label="Your Username">
           <input className="input" placeholder="e.g. MVA28" value={forgotUid}
             onChange={e => setForgotUid(e.target.value.toUpperCase())}
             onKeyDown={e => e.key === 'Enter' && handleForgot()} autoFocus />
         </FormGroup>
-        <button className="btn btn-primary" style={{ width: '100%', padding: 11 }} onClick={handleForgot}>Reset Password</button>
+        <button className="btn btn-primary" style={{ width: '100%', padding: 11 }} onClick={handleForgot}>Request Reset</button>
         <button className="btn btn-secondary btn-sm" style={{ width: '100%', marginTop: 8 }}
           onClick={() => { setShowForgot(false); setForgotMsg(''); setForgotUid(''); }}>← Back</button>
       </div>
@@ -1224,15 +1243,23 @@ function LoginScreen({ onLogin, driveToken, onConnectDrive, users, connectingDri
 
         {show2FA ? (
           <>
-            <Alert type="info" style={{ marginBottom: 14 }}>🔐 Manager sign-in requires a 2FA code.</Alert>
+            {enrollSecret ? (
+              <Alert type="info" style={{ marginBottom: 14 }}>
+                🔐 <b>Set up your authenticator (one time).</b> In Google or Microsoft Authenticator choose “Enter a setup key”, account <b>MBA47</b>, key:
+                <div style={{ fontFamily: 'DM Mono, monospace', fontSize: 15, letterSpacing: 2, margin: '8px 0', wordBreak: 'break-all', userSelect: 'all' }}>{enrollSecret}</div>
+                <a href={otpauthUri(enrollSecret)} style={{ fontSize: 11 }}>Open in authenticator app</a> · Then enter the 6-digit code it shows. Do this now, before anyone else signs in as manager.
+              </Alert>
+            ) : (
+              <Alert type="info" style={{ marginBottom: 14 }}>🔐 Enter the 6-digit code from your authenticator app.</Alert>
+            )}
             <FormGroup label="2FA Code">
               <input className="input" placeholder="6-digit code" maxLength={6} value={twoFACode}
                 onChange={e => setTwoFACode(e.target.value.replace(/\D/g, ''))}
                 onKeyDown={e => e.key === 'Enter' && verify2FA()} autoFocus />
             </FormGroup>
-            <button className="btn btn-primary" style={{ width: '100%', padding: 12 }} onClick={verify2FA}>Verify & Sign In</button>
+            <button className="btn btn-primary" style={{ width: '100%', padding: 12 }} onClick={verify2FA} disabled={busy2FA}>{busy2FA ? 'Checking…' : 'Verify & Sign In'}</button>
             <button className="btn btn-secondary btn-sm" style={{ width: '100%', marginTop: 8 }}
-              onClick={() => { setShow2FA(false); setErr(''); }}>← Back</button>
+              onClick={() => { setShow2FA(false); setEnrollSecret(''); setErr(''); }}>← Back</button>
           </>
         ) : (
           <>
@@ -1256,11 +1283,6 @@ function LoginScreen({ onLogin, driveToken, onConnectDrive, users, connectingDri
             </button>
             <button className="btn btn-secondary btn-sm" style={{ width: '100%' }}
               onClick={() => setShowForgot(true)}>🔑 Forgot Password?</button>
-            <button className="btn btn-secondary btn-sm" style={{ width: '100%', marginTop: 8 }}
-              onClick={openDiagnostics} disabled={!driveToken}
-              title={driveToken ? 'See recorded login attempts and failure reasons' : 'Not connected yet'}>
-              🔍 Trouble logging in? View event logs
-            </button>
             {registryLoadFailed ? (
               <div style={{ marginTop: 14, padding: '10px 12px', borderRadius: 8,
                 background: 'rgba(239,68,68,0.08)', border: '1px solid rgba(239,68,68,0.25)' }}>
@@ -1284,22 +1306,6 @@ function LoginScreen({ onLogin, driveToken, onConnectDrive, users, connectingDri
         )}
       </div>
 
-      {showDiag && (
-        <Modal title="🔍 Login Event Logs" onClose={() => setShowDiag(false)} wide>
-          <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 14 }}>
-            Recent login attempts across every user and device — this reads directly from team storage,
-            so it works even while you're stuck on this screen.
-          </div>
-          {diagLoading ? (
-            <div style={{ padding: 30, textAlign: 'center', color: 'var(--text-muted)' }}>⏳ Loading…</div>
-          ) : (
-            <>
-              <LoginIssuesBreakdown logs={diagLogs || []} highlightUid={uid.trim().toUpperCase()} />
-              <button className="btn btn-secondary btn-sm" style={{ marginTop: 14 }} onClick={openDiagnostics}>🔄 Refresh</button>
-            </>
-          )}
-        </Modal>
-      )}
     </div>
   );
 }
@@ -5331,13 +5337,11 @@ export default function App() {
     setPage(uid === 'MBA47' ? 'dashboard' : 'oncall');
 
     // Log the login event (fire-and-forget — non-blocking)
-    if (driveToken) {
-      createLogWriter(driveToken, uid, users)({
-        section: 'auth', level: 'info',
-        action: 'User login',
-        detail: `${users.find(u => u.id === uid)?.name || uid} signed in`,
-      }).catch(() => {});
-    }
+    createLogWriter(driveToken, uid, users)({
+      section: 'auth', level: 'info',
+      action: 'User login',
+      detail: `${users.find(u => u.id === uid)?.name || uid} signed in`,
+    }).catch(() => {});
 
     if (driveReady) {
       // Drive data already loaded (silent auto-connect succeeded before login).
@@ -5580,7 +5584,7 @@ export default function App() {
 
   const renderPage = () => {
     switch (page) {
-      case 'dashboard':  return isManager ? <Dashboard {...props} /> : <Alert type="warning">⚠ Dashboard restricted to managers.</Alert>;
+      case 'dashboard':  return isManager ? <Dashboard {...props} timekeeping={timekeeping} /> : <Alert type="warning">⚠ Dashboard restricted to managers.</Alert>;
       case 'oncall':     return <OnCall {...props} />;
       case 'myshift':    return <MyShift {...props} />;
       case 'calendar':   return <CalendarPage users={users} rota={rota} holidays={holidays} upgrades={upgrades} absences={absences} incidents={incidents} UK_BANK_HOLIDAYS={UK_BANK_HOLIDAYS} currentUser={currentUser} isManager={isManager} calendarEvents={calendarEvents} setCalendarEvents={setCalendarEvents} userCalendars={userCalendars} setUserCalendars={setUserCalendars} />;
