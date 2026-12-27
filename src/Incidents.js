@@ -2316,27 +2316,33 @@ export default function Incidents({
       return clipToOnCall([s, e], bhSet);
     };
 
-    // Merge a list of [start, end] intervals into union spans.
-    // Returns total unique minutes covered.
+    // ── Payroll hours: 1-hour minimum per call-out, clustered, rounded UP to whole hours ──
+    // Each incident is paid a minimum of 1 hour. Incidents that start inside an hour
+    // that is already being paid are part of the same call-out: the paid time runs from
+    // the earliest start to the latest finish, rounded UP to the next whole hour.
+    //   10:15–10:30, 10:30–10:50, 10:45–11:30  → 10:15 to 11:30 = 75 min → 2h
+    //   one incident 23:23–23:52               → 29 min → 1h (minimum)
+    // Only on-call minutes count (pieces are already clipped to the OnCall window).
+    // Returns total billable MINUTES (always a multiple of 60).
     const mergeIntervals = (intervals) => {
       if (!intervals.length) return 0;
       const sorted = [...intervals].sort((a, b) => a[0] - b[0]);
-      let totalMins = 0;
-      let curStart = sorted[0][0];
-      let curEnd   = sorted[0][1];
+      const paidMins = (st, en) => Math.max(60, Math.ceil((en - st) / 60) * 60);
+      let total = 0;
+      let cStart = sorted[0][0];
+      let cEnd   = sorted[0][1];
       for (let i = 1; i < sorted.length; i++) {
-        const [s, e] = sorted[i];
-        if (s <= curEnd) {
-          // Overlapping or adjacent — extend
-          curEnd = Math.max(curEnd, e);
+        const [st, en] = sorted[i];
+        const coveredUntil = cStart + paidMins(cStart, cEnd);  // end of the hour(s) already paid
+        if (st < coveredUntil) {
+          cEnd = Math.max(cEnd, en);                           // same call-out — extend
         } else {
-          totalMins += curEnd - curStart;
-          curStart = s;
-          curEnd   = e;
+          total += paidMins(cStart, cEnd);                     // close it, start a new call-out
+          cStart = st; cEnd = en;
         }
       }
-      totalMins += curEnd - curStart;
-      return totalMins;
+      total += paidMins(cStart, cEnd);
+      return total;
     };
 
     setTimesheets(prev => {
@@ -2375,7 +2381,7 @@ export default function Incidents({
           const timed   = entries.filter(e => e.pieces !== null);
           const untimed = entries.filter(e => e.pieces === null);
           const timedHrs   = mergeIntervals(timed.flatMap(e => e.pieces)) / 60;
-          const untimedHrs = untimed.length ? Math.max(...untimed.map(e => e.hrs)) : 0;
+          const untimedHrs = untimed.length ? Math.max(1, Math.ceil(Math.max(...untimed.map(e => e.hrs)))) : 0;
           let mergedHrs = Math.max(timedHrs, untimedHrs);
 
           mergedHrs = Math.round(mergedHrs * 100) / 100; // 2dp
