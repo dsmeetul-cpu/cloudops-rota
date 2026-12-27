@@ -4,6 +4,7 @@
 
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { UK_BANK_HOLIDAYS } from './utils/defaults';
+import { buildIncidentRows, applyIncidentRows, diffIncidentRows, fmtAbs } from './incidentPay';
 // ── Built-in schedule defaults (no import needed — avoids circular dep) ─────
 const _SCH_V1 = { id:'v1', wdHoursPerNight:12, weFriHrs:5, weSatHrs:24, weSunHrs:24, weMonHrs:7, weTotal:60, dailyEnd:'07:00', bhMonHrs:31, bhFriHrs:17, bhMidweekHrs:22 };
 const _SCH_V2 = { id:'v2', wdHoursPerNight:15, weFriHrs:6, weSatHrs:24, weSunHrs:24, weMonHrs:9, weTotal:63, dailyEnd:'09:00', bhMonHrs:33, bhFriHrs:15, bhMidweekHrs:24 };
@@ -740,6 +741,24 @@ function Payroll({ users, timesheets, setTimesheets, payconfig, toil, incidents,
   const safeInc       = Array.isArray(incidents) ? incidents : [];
   const bhList        = (typeof UK_BANK_HOLIDAYS !== 'undefined') ? UK_BANK_HOLIDAYS : [];
   const safeAdj       = Array.isArray(payrollAdjustments) ? payrollAdjustments : [];
+
+  // ── OnCall incident calc: keep timesheets in step with incidents ───────────
+  // Same rules as Incidents.js (shared in incidentPay.js): OnCall window only, 1h minimum
+  // per call-out, incidents inside a paid hour grouped, rounded UP to whole hours.
+  const bhSetPay = useMemo(() => new Set((bhList || []).map(b => b.date)), [bhList]);
+  const [ocCheck, setOcCheck] = useState(null);
+  useEffect(() => {
+    if (!isManager || typeof setTimesheets !== 'function') return;
+    const { wanted } = buildIncidentRows(incidents, bhSetPay);
+    setTimesheets(prev => applyIncidentRows(prev, wanted));
+  }, [isManager, incidents, bhSetPay]); // eslint-disable-line
+  const runOcCheck = () => {
+    const { wanted, detail } = buildIncidentRows(incidents, bhSetPay);
+    const changes = diffIncidentRows(safeTS, wanted);          // what was out of date
+    if (typeof setTimesheets === 'function') setTimesheets(prev => applyIncidentRows(prev, wanted));
+    const total = detail.reduce((a, d) => a + d.hours, 0);
+    setOcCheck({ at: new Date(), detail, changes, total });
+  };
 
   // Load export logs from Drive on mount — MUST be before early return
   useEffect(() => {
@@ -1556,6 +1575,10 @@ function Payroll({ users, timesheets, setTimesheets, payconfig, toil, incidents,
     <div>
       <PageHeader title="Payroll" sub={`Cycle: ${cycleLabel} · manager only`}
         actions={<div style={{ display:'flex', gap:8 }}>
+          <button className="btn btn-secondary btn-sm" onClick={runOcCheck}
+            title="Re-work every OnCall incident with the 1-hour-minimum rule, update payroll and show the breakdown">
+            🔍 Check OnCall Calc
+          </button>
           <button className="btn btn-secondary btn-sm" onClick={recalcPayroll}
             title="Cross-check incident timesheet entries against live incidents and remove orphans">
             ♻ Recalc
@@ -2024,6 +2047,62 @@ function Payroll({ users, timesheets, setTimesheets, payconfig, toil, incidents,
             </div>
           )}
         </div>
+      )}
+
+      {/* ── OnCall incident calc check ───────────────────────────────────── */}
+      {ocCheck && (
+        <Modal title="🔍 OnCall Incident Calculation" onClose={() => setOcCheck(null)} wide>
+          <div style={{ display:'flex', flexDirection:'column', gap:12, paddingTop:8 }}>
+            <Alert type={ocCheck.changes.length ? 'warning' : 'success'}>
+              {ocCheck.changes.length
+                ? <>Payroll was out of date for <strong>{ocCheck.changes.length}</strong> engineer-day{ocCheck.changes.length !== 1 ? 's' : ''} and has now been <strong>updated</strong>.</>
+                : <>✅ Payroll already matches the rules — nothing needed changing.</>}
+              {' '}Total incident hours across all history: <strong>{Math.round(ocCheck.total * 10) / 10}h</strong>.
+            </Alert>
+            <div style={{ fontSize:11, color:'var(--text-muted)' }}>
+              Rules: only OnCall time counts (Mon–Fri 18:00–09:00, weekends, bank holidays) · 1 hour minimum per call-out · incidents starting inside an hour already being paid are one call-out, paid from the earliest start to the latest finish rounded UP to the next whole hour.
+            </div>
+            {ocCheck.changes.length > 0 && (
+              <div className="card" style={{ padding:10 }}>
+                <div style={{ fontSize:12, fontWeight:700, marginBottom:6 }}>Changed</div>
+                {ocCheck.changes.slice(0, 40).map(c => (
+                  <div key={c.uid + c.date} style={{ display:'flex', justifyContent:'space-between', fontSize:12, padding:'2px 0' }}>
+                    <span>{safeUsers.find(u => u.id === c.uid)?.name || c.uid} · {c.date}</span>
+                    <span style={{ fontFamily:'DM Mono' }}><span style={{ color:'#fca5a5' }}>{Math.round(c.was*100)/100}h</span> → <span style={{ color:'#6ee7b7', fontWeight:700 }}>{Math.round(c.now*100)/100}h</span></span>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div style={{ fontSize:12, fontWeight:700 }}>Breakdown (newest first)</div>
+            <div style={{ maxHeight:340, overflowY:'auto' }}>
+              <table style={{ width:'100%', fontSize:11 }}>
+                <thead><tr><th style={{ textAlign:'left' }}>Engineer</th><th style={{ textAlign:'left' }}>Date</th><th style={{ textAlign:'left' }}>Incidents</th><th style={{ textAlign:'left' }}>Call-outs paid</th><th style={{ textAlign:'right' }}>Hours</th></tr></thead>
+                <tbody>
+                  {ocCheck.detail.slice(0, 120).map(d => (
+                    <tr key={d.uid + d.date}>
+                      <td>{safeUsers.find(u => u.id === d.uid)?.name?.split(' ')[0] || d.uid}</td>
+                      <td style={{ fontFamily:'DM Mono', whiteSpace:'nowrap' }}>{d.date}</td>
+                      <td style={{ maxWidth:260 }}>
+                        {d.incidents.map(i => (
+                          <div key={i.id} style={{ overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap', color: i.inWindow === false ? '#f59e0b' : 'inherit' }} title={i.title}>
+                            {(i.start || '').slice(11, 16)}–{(i.end || '').slice(11, 16)} {i.title}{i.inWindow === false ? ' (standard hours — not paid)' : ''}
+                          </div>
+                        ))}
+                      </td>
+                      <td style={{ fontFamily:'DM Mono' }}>
+                        {d.clusters.map((c, k) => <div key={k}>{fmtAbs(c.start)}–{fmtAbs(c.end)} → {c.paid / 60}h</div>)}
+                        {d.untimedHrs > 0 && <div>untimed → {d.untimedHrs}h</div>}
+                        {d.clusters.length === 0 && d.untimedHrs === 0 && <div style={{ color:'var(--text-muted)' }}>none in OnCall window</div>}
+                      </td>
+                      <td style={{ textAlign:'right', fontFamily:'DM Mono', fontWeight:700, color:'#6ee7b7' }}>{d.hours}h</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div style={{ display:'flex', justifyContent:'flex-end' }}><button className="btn btn-primary" onClick={() => setOcCheck(null)}>Close</button></div>
+          </div>
+        </Modal>
       )}
 
       {/* ── Adjustment add/edit modal ───────────────────────────────────────── */}
