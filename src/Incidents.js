@@ -3,6 +3,7 @@
 // Meetul Bhundia (MBA47) · Cloud Run Operations · December 2026
 
 import React, { useState, useRef, useEffect, useMemo } from 'react';
+import { buildIncidentRows, applyIncidentRows } from './incidentPay';
 
 // ── Constants ──────────────────────────────────────────────────────────────
 const SEVERITIES    = ['Disaster', 'Critical', 'High', 'Medium', 'Low'];
@@ -182,51 +183,6 @@ function detectIncidentType(startTime) {
     reason = `${timeStr} on ${dayNames[dow]} is between 09:00–18:00 — Daily hours`;
   }
   return { isOnCall: onCall, reason };
-}
-
-// ── OnCall time clipping for payroll / TOIL ────────────────────────────────
-// Only time that falls INSIDE the OnCall window earns payroll / TOIL:
-//   Mon–Fri 18:00 → 09:00, all day Sat & Sun, all day on weekday bank holidays.
-// Any part of an incident that falls in standard hours (Mon–Fri 09:00–18:00)
-// is Daily work and is NOT counted, even if the incident was logged as OnCall.
-const MINS_PER_DAY = 1440;
-
-// 'YYYY-MM-DD[T ]HH:MM' → absolute minutes (timezone-free). Returns null if unparseable.
-function absMins(str) {
-  if (!str) return null;
-  const m = String(str).match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?/);
-  if (!m) return null;
-  return Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0)) / 60000;
-}
-
-// OnCall windows (absolute minutes) overlapping [fromAbs, toAbs]
-function onCallSegments(fromAbs, toAbs, bhSet) {
-  const segs = [];
-  const firstDay = Math.floor(fromAbs / MINS_PER_DAY) - 1;
-  const lastDay  = Math.floor(toAbs   / MINS_PER_DAY) + 1;
-  for (let d = firstDay; d <= lastDay; d++) {
-    const base = d * MINS_PER_DAY;
-    const dt   = new Date(base * 60000);
-    const dow  = dt.getUTCDay();
-    const ds   = dt.toISOString().slice(0, 10);
-    if (dow === 0 || dow === 6 || (bhSet && bhSet.has(ds))) {
-      segs.push([base, base + MINS_PER_DAY]);
-    } else {
-      segs.push([base, base + 9 * 60]);                 // 00:00–09:00
-      segs.push([base + 18 * 60, base + MINS_PER_DAY]); // 18:00–24:00
-    }
-  }
-  return segs;
-}
-
-// Parts of [start, end] that lie inside the OnCall window
-function clipToOnCall([start, end], bhSet) {
-  const out = [];
-  onCallSegments(start, end, bhSet).forEach(([a, b]) => {
-    const x = Math.max(start, a), y = Math.min(end, b);
-    if (y > x) out.push([x, y]);
-  });
-  return out;
 }
 
 function fmtUTC(v){
@@ -2276,141 +2232,12 @@ export default function Incidents({
   );
 
   // ── Sync incident hours → timesheets (Payroll reads these) ─────────────
-  //
-  // Overlapping incidents on the same date for the same person are merged
-  // using a union-of-intervals approach so only unique on-call time is paid.
-  //
-  // Example: Inc1 21:00–00:00 (3h) + Inc2 22:00–22:30 (0.5h, fully inside)
-  //   → merged span 21:00–00:00 = 3h total (not 3.5h)
-  //
-  // Intervals are built from startTime/endTime when present, otherwise the
-  // incident's `hours` field is treated as a block anchored at startTime (or
-  // just used as-is when no time info exists, to preserve backward compat).
-  //
-  // Overnight spans (e.g. 22:00–02:00) are stored as [1320, 1560+] where
-  // values ≥ 1440 represent minutes into the next day — this lets the merge
-  // algorithm treat them as a single continuous interval per night.
+  // All the rules (OnCall window, 1-hour minimum, clustering, rounding up) live in
+  // incidentPay.js so Payroll's "Check OnCall calc" button uses exactly the same maths.
   useEffect(() => {
     if (typeof setTimesheets !== 'function') return;
-
-    // Absolute-minute interval for an incident, CLIPPED to the OnCall window.
-    // Returns an array of [start, end] pieces (possibly empty when the whole
-    // incident fell in standard hours), or null when there are no usable times
-    // (then the logged `hours` figure is used as-is).
-    const incIntervals = (inc) => {
-      const hrs = Number(inc.hours) || 0;
-      let s = absMins(inc.startTime);
-      if (s === null) {
-        // legacy "HH:MM" start — anchor to the incident date
-        const m = String(inc.startTime || '').match(/^(\d{2}):(\d{2})/);
-        const base = absMins(inc.date);
-        if (!m || base === null) return null;
-        s = base + (+m[1]) * 60 + (+m[2]);
-      }
-      let e = absMins(inc.endTime);
-      if (e === null || e <= s) {
-        // no usable end time — derive from the hours field
-        if (hrs <= 0) return null;
-        e = s + hrs * 60;
-      }
-      return clipToOnCall([s, e], bhSet);
-    };
-
-    // ── Payroll hours: 1-hour minimum per call-out, clustered, rounded UP to whole hours ──
-    // Each incident is paid a minimum of 1 hour. Incidents that start inside an hour
-    // that is already being paid are part of the same call-out: the paid time runs from
-    // the earliest start to the latest finish, rounded UP to the next whole hour.
-    //   10:15–10:30, 10:30–10:50, 10:45–11:30  → 10:15 to 11:30 = 75 min → 2h
-    //   one incident 23:23–23:52               → 29 min → 1h (minimum)
-    // Only on-call minutes count (pieces are already clipped to the OnCall window).
-    // Returns total billable MINUTES (always a multiple of 60).
-    const mergeIntervals = (intervals) => {
-      if (!intervals.length) return 0;
-      const sorted = [...intervals].sort((a, b) => a[0] - b[0]);
-      const paidMins = (st, en) => Math.max(60, Math.ceil((en - st) / 60) * 60);
-      let total = 0;
-      let cStart = sorted[0][0];
-      let cEnd   = sorted[0][1];
-      for (let i = 1; i < sorted.length; i++) {
-        const [st, en] = sorted[i];
-        const coveredUntil = cStart + paidMins(cStart, cEnd);  // end of the hour(s) already paid
-        if (st < coveredUntil) {
-          cEnd = Math.max(cEnd, en);                           // same call-out — extend
-        } else {
-          total += paidMins(cStart, cEnd);                     // close it, start a new call-out
-          cStart = st; cEnd = en;
-        }
-      }
-      total += paidMins(cStart, cEnd);
-      return total;
-    };
-
-    setTimesheets(prev => {
-      const ts = prev && typeof prev === 'object' ? prev : {};
-
-      // Collect per-person per-date incident lists
-      // rawByUser[uid][date] = [ { hrs, interval } ]
-      const rawByUser = {};
-      const addToUser = (uid, date, hrs, pieces) => {
-        ((rawByUser[uid] ||= {})[date] ||= []).push({ hrs, pieces });
-      };
-
-      safe.forEach(inc => {
-        if (inc.isDaily) return;
-        const hrs = Number(inc.hours) || 0;
-        if (hrs <= 0 || !inc.date) return;
-        const pieces = incIntervals(inc); // OnCall-only [start,end] pieces, or null if untimed
-        const people = [
-          inc.assigned_to,
-          ...((Array.isArray(inc.co_responders) ? inc.co_responders : [])
-            .filter(uid => uid && uid !== inc.assigned_to)),
-        ].filter(Boolean);
-        people.forEach(uid => addToUser(uid, inc.date, hrs, pieces));
-      });
-
-      // Convert rawByUser → wanted rows with merged hours
-      const wanted = {};
-      Object.entries(rawByUser).forEach(([uid, byDate]) => {
-        Object.entries(byDate).forEach(([date, entries]) => {
-          const dow = new Date(date + 'T12:00:00').getDay();
-          const isWeekend = dow === 0 || dow === 6;
-
-          // Timed incidents: union of their OnCall-only pieces (overlaps counted once,
-          // standard-hours time already removed). Untimed incidents have no times to
-          // clip or overlap, so take the largest logged figure (never summed).
-          const timed   = entries.filter(e => e.pieces !== null);
-          const untimed = entries.filter(e => e.pieces === null);
-          const timedHrs   = mergeIntervals(timed.flatMap(e => e.pieces)) / 60;
-          const untimedHrs = untimed.length ? Math.max(1, Math.ceil(Math.max(...untimed.map(e => e.hrs)))) : 0;
-          let mergedHrs = Math.max(timedHrs, untimedHrs);
-
-          mergedHrs = Math.round(mergedHrs * 100) / 100; // 2dp
-          if (mergedHrs <= 0) return;
-
-          (wanted[uid] ||= []).push({
-            week: `INC ${date}`, // keyed by date so all incidents on same day collapse to one row
-            date,
-            worked_wd: isWeekend ? 0 : mergedHrs,
-            worked_we: isWeekend ? mergedHrs : 0,
-          });
-        });
-      });
-
-      let changed = false;
-      const next = { ...ts };
-      const touchedUsers = new Set([...Object.keys(wanted), ...Object.keys(ts)]);
-      touchedUsers.forEach(uid => {
-        const existing   = Array.isArray(ts[uid]) ? ts[uid] : [];
-        const nonIncRows = existing.filter(e => !(e.week || '').startsWith('INC '));
-        const newRows    = wanted[uid] || [];
-        const merged     = [...nonIncRows, ...newRows];
-        if (JSON.stringify(existing) !== JSON.stringify(merged)) {
-          next[uid] = merged;
-          changed = true;
-        }
-      });
-      return changed ? next : prev;
-    });
+    const { wanted } = buildIncidentRows(safe, bhSet);
+    setTimesheets(prev => applyIncidentRows(prev, wanted));
   }, [safe, setTimesheets, bhSet]);
 
   const toast = (msg) => {
