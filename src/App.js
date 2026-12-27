@@ -2157,7 +2157,9 @@ function calcOncallPay(timesheetEntries, hourlyRate, upgradeHrs = 0, bankHolHrs 
     .filter(e => {
       if (!e.week || !e.week.startsWith('INC')) return false;
       const incId = e.week.slice(4).trim();
-      if (liveIncidentIds && !liveIncidentIds.has(incId)) return false;
+      // Rows written by Incidents.js are keyed by date ("INC 2026-12-26"); older ones by incident id.
+      const isDateKey = /^\d{4}-\d{2}-\d{2}$/.test(incId);
+      if (!isDateKey && liveIncidentIds && !liveIncidentIds.has(incId)) return false;
       return true;
     })
     .forEach(e => {
@@ -3741,7 +3743,7 @@ function Capacity({ users, rota, holidays, timesheets, incidents, isManager }) {
     const resolvedIncs = (incidents||[]).filter(i=>i.assigned_to===u.id&&i.status==='Resolved').length;
     const availPct = Math.round(((planWeeks-leaveWeeks)/planWeeks)*100);
     const liveIds = new Set((incidents||[]).map(i=>i.id));
-    const incHrs = sheets.filter(e=>e.week&&e.week.startsWith('INC')&&liveIds.has(e.week.slice(4).trim())).reduce((a,e)=>a+(e.weekday_oncall||0)+(e.weekend_oncall||0),0);
+    const incHrs = sheets.filter(e=>e.week&&e.week.startsWith('INC')&&(/^\d{4}-\d{2}-\d{2}$/.test(e.week.slice(4).trim())||liveIds.has(e.week.slice(4).trim()))).reduce((a,e)=>a+(((e.worked_wd||0)+(e.worked_we||0))>0?(e.worked_wd||0)+(e.worked_we||0):(e.weekday_oncall||0)+(e.weekend_oncall||0)),0);
     return { ...u, leaveWeeks, totalOC, ocIncs, openIncs, resolvedIncs, availPct, incHrs };
   });
 
