@@ -630,8 +630,8 @@ export default function Dashboard({ users = [], rota = {}, holidays = [], incide
                 const sheets = timesheets[u.id] || [];
                 const oc = sheets.reduce((a, b) => a + (b.weekday_oncall || 0) + (b.weekend_oncall || 0), 0);
                 const live = new Set((incidents || []).map(i => i.id));
-                const incHrs = sheets.filter(e => e.week && e.week.startsWith('INC') && live.has(e.week.slice(4).trim()))
-                  .reduce((a, e) => a + (e.weekday_oncall || 0) + (e.weekend_oncall || 0), 0);
+                const incHrs = sheets.filter(e => e.week && e.week.startsWith('INC') && (/^\d{4}-\d{2}-\d{2}$/.test(e.week.slice(4).trim()) || live.has(e.week.slice(4).trim())))
+                  .reduce((a, e) => a + (((e.worked_wd || 0) + (e.worked_we || 0)) > 0 ? (e.worked_wd || 0) + (e.worked_we || 0) : (e.weekday_oncall || 0) + (e.weekend_oncall || 0)), 0);
                 const userInc = incidents.filter(i => i.assigned_to === u.id);
                 const holDays = (holidays || []).filter(h => h.userId === u.id && h.type === 'Annual Leave' && notRejected(h))
                   .reduce((a, h) => a + Math.round((new Date(h.end) - new Date(h.start)) / 86400000) + 1, 0);
