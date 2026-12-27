@@ -169,6 +169,21 @@ function Avatar({ user, size = 32 }) {
   );
 }
 
+// ── liveIncidentKeys ───────────────────────────────────────────────────────────
+// Incident time is written to timesheets by Incidents.js as one row per person per
+// day, keyed "INC <date>" (older rows were keyed "INC <incidentId>"). The set of
+// "live" keys therefore has to contain BOTH the incident ids and the dates of
+// on-call incidents that have hours; otherwise every new row looks orphaned and is
+// dropped from payroll (and removed by Recalc).
+export function liveIncidentKeys(incidents) {
+  const set = new Set();
+  (Array.isArray(incidents) ? incidents : []).forEach(i => {
+    if (i.id) set.add(i.id);
+    if (!i.isDaily && i.date && (Number(i.hours) || 0) > 0) set.add(String(i.date).slice(0, 10));
+  });
+  return set;
+}
+
 // ── calcOncallPay ─────────────────────────────────────────────────────────────
 // Schedule-versioned: picks the correct WD/WE hours for each individual date
 // based on whether that date falls before or after the W35 cutover (24 Aug 2026).
@@ -843,7 +858,7 @@ function Payroll({ users, timesheets, setTimesheets, payconfig, toil, incidents,
     ).reduce((s, o) => s + (o.hours || 0), 0);
 
     // Build a Set of live incident IDs so calcOncallPay can exclude orphaned INC timesheet entries
-    const liveIncidentIds = new Set((Array.isArray(incidents) ? incidents : []).map(i => i.id));
+    const liveIncidentIds = liveIncidentKeys(incidents);
 
     const oc = calcOncallPay(ts, hourly, upgradeHrs, bankHolHrs, rotaForUser, userHols, bhList, startDs, endDs, liveIncidentIds, appSettings);
     const tb = calcTOILBalance(safeTS[u.id], safeToil, u.id);
@@ -1470,7 +1485,7 @@ function Payroll({ users, timesheets, setTimesheets, payconfig, toil, incidents,
   // ── Recalc: purge orphaned INC timesheet entries not linked to any live incident ──
   const [recalcMsg, setRecalcMsg] = useState('');
   const recalcPayroll = () => {
-    const liveIds = new Set(safeInc.map(i => i.id));
+    const liveIds = liveIncidentKeys(safeInc);
     let removed = 0;
     setTimesheets(prev => {
       const updated = {};
