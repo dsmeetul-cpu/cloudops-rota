@@ -25,6 +25,7 @@ const FILES = {
   rota:          'rota.json',
   holidays:      'holidays.json',
   incidents:     'incidents.json',
+  incidentLog:   'incident_log.json',   // small index only (no titles/notes/screenshots) — the one incident file on Google
   timesheets:    'timesheets.json',
   upgrades:      'upgrades.json',
   wiki:          'wiki.json',
@@ -99,7 +100,18 @@ const GOOGLE_FOR_DATA = false;
 // it does NOT stop someone who digs the key out of the app's published code.
 // Set REACT_APP_PAYCONFIG_KEY at build time to use your own key (changing it later
 // makes the existing file unreadable — decrypt/re-save first).
-const ENCRYPTED_KEYS = new Set(['payconfig', 'toil', 'eventsLog', 'security']);
+// ── Time Keeping storage switch ──────────────────────────────────────────────
+// true  → GOOGLE DRIVE leads: timekeeping.json is one shared, encrypted file that every open app
+//         polls, so check-ins show up within seconds. The MANAGER's app mirrors every change into
+//         the 3D Drive folder (Timekeeping_Secure/timekeeping.json + daily backups), compares each
+//         change with the last accepted copy and raises an alert for suspicious edits (changed
+//         check-in time/date/status, deleted entries, self-approvals), naming who last edited the
+//         Google file. This DETECTS tampering and lets you restore; it cannot PREVENT it.
+// false → the 3D Drive folder design (engineer inbox + sealed master): prevents tampering but only
+//         updates while the manager's app is open.
+// Flip this one constant to switch. The folder code below is kept, unused, while this is true.
+const TK_ON_GOOGLE = true;
+const ENCRYPTED_KEYS = new Set(['payconfig', 'toil', 'incidentLog', 'eventsLog', 'security', ...(TK_ON_GOOGLE ? ['timekeeping'] : [])]);
 const ENC_PASS = (typeof process !== 'undefined' && process.env && process.env.REACT_APP_PAYCONFIG_KEY) || 'cloudops-rota|payconfig|v1|7f3c9a1e5b2d48c6';
 export const isEncryptedUnlocked = () => true;
 const isEnvelope = v => !!v && typeof v === 'object' && v.__enc === 1 && typeof v.data === 'string';
@@ -603,7 +615,7 @@ export const getStorageMode = () => STORAGE_MODE;
 export function setStorageMode(m) { STORAGE_MODE = (m === 'newest' || m === 'folder') ? m : 'lite'; try { localStorage.setItem('cr_storage_mode', STORAGE_MODE); } catch (_) {} emitStatus(); }
 
 // Keys that never leave Google Drive (user logins / accounts).
-const GOOGLE_ONLY_KEYS = new Set(['users']);
+const GOOGLE_ONLY_KEYS = new Set(['users', 'incidentLog', ...(TK_ON_GOOGLE ? ['timekeeping'] : [])]);
 
 // modifiedTime values produced by OUR OWN saves, so live-update polling can
 // tell "someone else saved" from "that was me" and not re-apply our own data.
@@ -849,18 +861,48 @@ async function googleTracked(fn) {
 
 // ═══ Public API (same names/signatures App.js already uses) ═════════════════
 
+// ── Incident log (Google) vs incident details (3D Drive folder) ──────────────────────────────────
+// incidents.json (titles, notes, screenshots, customers) stays in the folder only. Google holds a
+// small encrypted index: id, date, times, hours, engineer(s), status, daily/major flags. Without the
+// folder, the app shows that index with the details locked.
+const INC_LOG_FIELDS = ['id', 'date', 'startTime', 'endTime', 'hours', 'assigned_to', 'co_responders', 'status', 'isDaily', 'isMajor'];
+export function incidentLogFrom(list) {
+  return (Array.isArray(list) ? list : []).filter(i => i && !i._locked).map(i => {
+    const o = {}; INC_LOG_FIELDS.forEach(f => { if (i[f] !== undefined && i[f] !== null && i[f] !== '') o[f] = i[f]; }); return o;
+  });
+}
+let incLogJson = null, incLogChain = Promise.resolve();
+function mirrorIncidentLog(token, list) {
+  const log = incidentLogFrom(list); const json = JSON.stringify(log);
+  if (json === incLogJson) return incLogChain;
+  incLogChain = incLogChain.then(async () => {
+    try { await googleTracked(async () => googleWrite(token, 'incidentLog', await encryptEnvelope(log), { skipConflictCheck: true })); incLogJson = json; }
+    catch (e) { console.warn('incident log (Google) not updated:', e.message); }
+  });
+  return incLogChain;
+}
+function lockedIncidents(log) {
+  return (Array.isArray(log) ? log : []).map(i => ({ ...i, title: '🔒 Details are on the 3D Drive', issueContent: '', _locked: true }));
+}
+
 export async function driveWrite(token, key, data, opts = {}) {
+  const plainData = data;
+  if (key === 'incidents' && Array.isArray(data) && data.some(i => i && i._locked)) throw new Error('Incident details are locked on this PC (3D Drive folder not connected) — nothing was saved.');
   if (key === 'timekeeping' && usesTdx(key)) { await tkWrite(data); noteOwnWrite(key); return {}; }   // tamper-resistant path
   if (ENCRYPTED_KEYS.has(key)) data = await encryptEnvelope(data);   // throws while locked — never writes plain text
   if (!usesTdx(key)) {
     if (!GOOGLE_FOR_DATA && !GOOGLE_ONLY_KEYS.has(key)) throw new Error('The 3D Drive folder is not connected — nothing was saved. Reconnect the folder and try again.');
-    const r = await googleTracked(() => googleWrite(token, key, data, opts)); noteOwnWrite(key); return r;
+    const r = await googleTracked(() => googleWrite(token, key, data, opts)); noteOwnWrite(key);
+    if (key === 'timekeeping' && TK_ON_GOOGLE) tkMirrorAndCheck(token, plainData, true).catch(e => console.warn('timekeeping mirror:', e.message));
+    return r;
   }
   const body = JSON.stringify(data, null, 2);
   if (FOLDER_ONLY_KEYS.has(key) || !GOOGLE_FOR_DATA) {            // no Google copy at all
     try { await tdxWrite(key, body, 'application/json'); }
     catch (e) { throw new Error(`Could not save to the 3D Drive folder (${e.message}). Check the folder connection.`); }
-    noteOwnWrite(key); return {};
+    noteOwnWrite(key);
+    if (key === 'incidents') mirrorIncidentLog(token, plainData);
+    return {};
   }
   // FOLDER IS THE MAIN STORE. The save counts as done when the folder write succeeds.
   // The Google copy is a background backup: it runs in parallel, is never allowed to
@@ -899,8 +941,13 @@ const googleTime = (key) => Date.parse(fileMeta[key]?.modifiedTime || '') || 0;
 // The folder can lag behind (the sync client may not have delivered someone's
 // latest save yet); reading only the folder would let a stale copy be merged
 // and written back over newer data. If one side is behind it is brought up to date.
-export async function driveRead(token, key) { return decodeIfEnc(key, await driveReadRaw(token, key)); }
+export async function driveRead(token, key) {
+  const d = await decodeIfEnc(key, await driveReadRaw(token, key));
+  if (key === 'timekeeping' && TK_ON_GOOGLE) tkMirrorAndCheck(token, d, false).catch(e => console.warn('timekeeping mirror:', e.message));
+  return d;
+}
 async function driveReadRaw(token, key) {
+  if (key === 'timekeeping' && TK_ON_GOOGLE) await tkMigrateToGoogleOnce(token);   // one-off: bring folder-era check-ins across
   if (key === 'timekeeping' && usesTdx(key)) return tkRead();                 // tamper-resistant path
   if (!usesTdx(key)) return (GOOGLE_FOR_DATA || GOOGLE_ONLY_KEYS.has(key)) ? googleRead(token, key) : null;
   if (!GOOGLE_FOR_DATA) return tdxReadRaw(key, false);                 // folder only
@@ -988,7 +1035,8 @@ async function googleFetchKeys(token, keys) {
 
 export async function loadAllFromDrive(token, defaults) {
   const r = await loadAllRaw(token, defaults);
-  if (tdxEnabled()) { try { r.timekeeping = await tkRead(); } catch (e) { console.warn('timekeeping load failed:', e.message); } }
+  if (TK_ON_GOOGLE) { /* timekeeping comes from Google and is decoded below */ }
+  else if (tdxEnabled()) { try { r.timekeeping = await tkRead(); } catch (e) { console.warn('timekeeping load failed:', e.message); } }
   else if (isEnvelope(r.timekeeping)) r.timekeeping = defaults.timekeeping ?? {};
   for (const k of ENCRYPTED_KEYS) {
     try {
@@ -997,6 +1045,11 @@ export async function loadAllFromDrive(token, defaults) {
       if (wasPlain && tdxEnabled()) driveWrite(token, k, r[k], { skipConflictCheck: true }).catch(() => {});   // one-off: encrypt the old plain-text file
     }
     catch (_) { r[k] = defaults[k] ?? null; }
+  }
+  if (tdxEnabled() && Array.isArray(r.incidents)) {
+    mirrorIncidentLog(token, r.incidents);                                   // keep the Google index in step (also seeds it the first time)
+  } else if (!tdxEnabled() && Array.isArray(r.incidentLog) && r.incidentLog.length) {
+    r.incidents = lockedIncidents(r.incidentLog);                            // no folder: index only, details locked
   }
   return r;
 }
@@ -1094,7 +1147,8 @@ export async function migrateGoogleToThreeDX(token, onProgress) {
 //   }), [token]);
 export function subscribeToChanges(token, { keys, onChange, intervalMs } = {}) {
   let stopped = false, busy = false;
-  const watch = (keys || Object.keys(FILES)).filter(k => !GOOGLE_ONLY_KEYS.has(k) || !tdxEnabled());
+  const gLive = k => TK_ON_GOOGLE && k === 'timekeeping';                  // lives on Google, polled even with a folder connected
+  const watch = (keys || Object.keys(FILES)).filter(k => !GOOGLE_ONLY_KEYS.has(k) || !tdxEnabled() || gLive(k));
   const seen = {};
   const tick = async () => {
     if (stopped || busy || document.hidden) return;
@@ -1104,10 +1158,14 @@ export function subscribeToChanges(token, { keys, onChange, intervalMs } = {}) {
       let times;
       if (useT) { await tdxList(); times = {}; Object.keys(tdxMeta).forEach(k => { times[k] = tdxMeta[k].modifiedTime; }); }
       else if (GOOGLE_FOR_DATA) times = await googleListMeta(token);
-      else { busy = false; return; }
+      else if (!(TK_ON_GOOGLE && token)) { busy = false; return; }
+      else times = {};
+      const gtimes = (GOOGLE_FOR_DATA && !useT) ? times : (TK_ON_GOOGLE && token ? await googleListMeta(token).catch(() => ({})) : {});
       for (const key of watch) {
         let mt = (useT && !GOOGLE_ONLY_KEYS.has(key)) ? times[key] : (useT ? undefined : times[key]);
-        if (key === 'timekeeping' && useT && LOCAL.dir) mt = await tkFingerprint().catch(() => mt);
+        if (gLive(key) && TK_ID.isManager && !gMirroredOnce) { gMirroredOnce = true; driveRead(token, key).catch(() => {}); }   // first look: mirror to the folder
+        if (gLive(key)) mt = gtimes[key];
+        else if (key === 'timekeeping' && useT && LOCAL.dir) mt = await tkFingerprint().catch(() => mt);
         if (!mt) continue;
         if (seen[key] === undefined) { seen[key] = mt; continue; }       // first look = baseline
         if (mt === seen[key]) continue;
@@ -1123,7 +1181,7 @@ export function subscribeToChanges(token, { keys, onChange, intervalMs } = {}) {
   // Re-schedules itself so the speed adapts if a folder is connected later:
   // folder checks are local and cheap (5s); Google polling is a network call (15s).
   let timer = null;
-  const loop = async () => { await tick(); if (!stopped) timer = setTimeout(loop, intervalMs || (LOCAL.dir ? 5000 : 15000)); };
+  const loop = async () => { await tick(); if (!stopped) timer = setTimeout(loop, intervalMs || (TK_ON_GOOGLE ? 6000 : (LOCAL.dir ? 5000 : 15000))); };
   const vis = () => { if (!document.hidden) tick(); };
   document.addEventListener('visibilitychange', vis);
   loop();
@@ -1443,6 +1501,119 @@ function tkApply(m, e) {
   return r;
 }
 
+// ── Google-led mode: mirror to the 3D Drive folder + tamper watch ────────────────────
+// Manager's app only. Every time it reads or writes the Google file it (1) compares it with the
+// last accepted copy and raises alerts for suspicious changes, then (2) saves the copy to
+// Timekeeping_Secure/timekeeping.json (encrypted) and a daily backup.
+let gLast = null, gMirrorJson = '', gMirroredOnce = false, gToken = null, gMgrName = '';
+const G_FIELDS_LOCKED = ['date', 'checkIn', 'status'];
+function tkDiffG(prev, next) {
+  const out = [];
+  const uids = new Set([...Object.keys(prev || {}), ...Object.keys(next || {})]);
+  uids.forEach(uid => {
+    const a = new Map(((prev && prev[uid]) || []).map(e => [e.id, e]));
+    const b = new Map(((next && next[uid]) || []).map(e => [e.id, e]));
+    a.forEach((old, id) => {
+      const cur = b.get(id);
+      const label = `${old.date || '?'} ${old.checkIn || ''}`.trim();
+      if (!cur) { out.push({ uid, entryId: id, kind: 'removed', detail: `Entry ${label} was deleted` }); return; }
+      G_FIELDS_LOCKED.forEach(f => { if ((old[f] ?? null) !== (cur[f] ?? null)) out.push({ uid, entryId: id, kind: 'edited', detail: `${label}: ${f} changed from "${old[f] ?? ''}" to "${cur[f] ?? ''}"` }); });
+      if (old.checkOut && (old.checkOut !== cur.checkOut)) out.push({ uid, entryId: id, kind: 'edited', detail: `${label}: check-out changed from "${old.checkOut}" to "${cur.checkOut ?? ''}"` });
+      if (!old.confirmedByManager && cur.confirmedByManager) out.push({ uid, entryId: id, kind: 'approval', detail: `${label}: marked as confirmed by the manager` });
+      if (!old.lateReasonApproved && cur.lateReasonApproved) out.push({ uid, entryId: id, kind: 'approval', detail: `${label}: late reason marked as approved` });
+    });
+    b.forEach((cur, id) => {
+      if (a.has(id)) return;
+      if (cur.confirmedByManager || cur.lateReasonApproved) out.push({ uid, entryId: id, kind: 'approval', detail: `New entry ${cur.date || '?'} ${cur.checkIn || ''} arrived already approved` });
+    });
+  });
+  return out;
+}
+async function tkLastModifier(token) {
+  try {
+    const id = fileIds.timekeeping || await getFileId(token, FILES.timekeeping, folderId);
+    if (!id) return '';
+    const r = await fetch(`https://www.googleapis.com/drive/v3/files/${id}?fields=lastModifyingUser(displayName)`, { headers: { Authorization: `Bearer ${token}` } }).then(x => x.json());
+    return (r && r.lastModifyingUser && r.lastModifyingUser.displayName) || '';
+  } catch (_) { return ''; }
+}
+async function tkMirrorAndCheck(token, data, mine) {
+  if (!TK_ON_GOOGLE || !TK_ID.isManager || !LOCAL.dir || !data || typeof data !== 'object' || isEnvelope(data)) return;
+  gToken = token || gToken;
+  return tkSerial(async () => {
+    const secure = await tkSub(LOCAL.dir, TK_SECURE, true);
+    if (gLast === null) gLast = (await tkReadFile(secure, TK_MASTER, 'secure').catch(() => null)) || null;
+    if (mine) { if (!gMgrName) gMgrName = await tkLastModifier(token); }
+    else if (gLast) {
+      const hits = tkDiffG(gLast, data);
+      if (hits.length) {
+        const who = await tkLastModifier(token);
+        if (!(who && gMgrName && who === gMgrName)) {          // the manager's own edits from another screen are fine
+          const now = new Date().toISOString();
+          const seal = (await tkReadFile(secure, TK_SEAL, 'secure').catch(() => null)) || { files: {}, flags: [] };
+          seal.flags = [...(seal.flags || []), ...hits.map((h, i) => ({ id: `g|${Date.now()}|${i}|${h.entryId}`, uid: h.uid, entryId: h.entryId, kind: h.kind, detail: `${h.detail}${who ? ` — Google file last edited by ${who}` : ''}`, at: now }))].slice(-200);
+          await tkWriteFile(secure, TK_SEAL, seal);
+        }
+      }
+    }
+    gLast = data;
+    const json = tkStable(data);
+    if (json !== gMirrorJson) {
+      await tkWriteFile(secure, TK_MASTER, data);                 // the 3D Drive copy
+      gMirrorJson = json;
+      tkBackup(secure, data, false);
+    }
+  });
+}
+// Manager: put a Google-era backup back as the live Google file (and the mirror).
+async function tkRestoreGoogle(name) {
+  if (!gToken) throw new Error('Open the Time Keeping page first so the app is connected to Google, then try again.');
+  return tkSerial(async () => {
+    const secure = await tkSub(LOCAL.dir, TK_SECURE, true);
+    const dir = await tkSub(secure, 'Backups', false); if (!dir) throw new Error('No backups folder.');
+    const obj = await tkReadFile(dir, name, 'backup'); if (!obj || typeof obj !== 'object') throw new Error('That backup could not be read.');
+    if (gLast) await tkBackup(secure, gLast, false);
+    await googleWrite(gToken, 'timekeeping', await encryptEnvelope(obj), { skipConflictCheck: true });   // live poll refreshes every screen
+    gLast = obj; gMirrorJson = '';
+    return { users: Object.keys(obj).length };
+  });
+}
+
+// ── One-off: bring check-ins recorded during the folder era across to Google ──────────
+// Runs once, in the manager's browser, the first time Time Keeping is read after the switch.
+// Merges the folder's sealed master (plus any unsealed inbox events) into the Google file by
+// entry id; where both have an entry the folder copy wins (it holds the later approvals).
+let tkMigrating = null;
+function tkMigrateToGoogleOnce(token) {
+  const FLAG = 'cro_tk_to_google_v1';
+  try { if (localStorage.getItem(FLAG)) return Promise.resolve(); } catch (_) { return Promise.resolve(); }
+  if (!TK_ID.isManager || !LOCAL.dir || !token) return Promise.resolve();
+  if (tkMigrating) return tkMigrating;
+  tkMigrating = (async () => {
+    try {
+      const secure = await tkSub(LOCAL.dir, TK_SECURE, false);
+      let folderData = null;
+      if (secure) folderData = await tkRead();
+      if (folderData && Object.keys(folderData).length) {
+        const g = await decodeIfEnc('timekeeping', await googleRead(token, 'timekeeping').catch(() => null));
+        const merged = {};
+        const uids = new Set([...Object.keys(g && typeof g === 'object' && !isEnvelope(g) ? g : {}), ...Object.keys(folderData)]);
+        uids.forEach(u => {
+          const byId = new Map();
+          ((g && g[u]) || []).forEach(e => byId.set(e.id, e));
+          (folderData[u] || []).forEach(e => byId.set(e.id, e));      // folder copy wins
+          merged[u] = [...byId.values()];
+        });
+        // not marked as 'our own write' on purpose: the live-update poll then refreshes every open screen with the merged data
+        await googleWrite(token, 'timekeeping', await encryptEnvelope(merged), { skipConflictCheck: true });
+      }
+      try { localStorage.setItem(FLAG, new Date().toISOString()); } catch (_) {}
+    } catch (e) { console.warn('timekeeping migration to Google failed (will retry next load):', e.message); }
+    finally { tkMigrating = null; }
+  })();
+  return tkMigrating;
+}
+
 // ── Tamper alarm + daily backups ────────────────────────────────────────────
 // Every time the manager's app writes the master it records a SHA-256 fingerprint in the seal file.
 // Readers compare; if the master no longer matches for 2+ minutes (to allow for sync lag), an alarm
@@ -1487,6 +1658,7 @@ export async function listTkBackups() {
 export async function restoreTkBackup(name) {
   if (!LOCAL.dir || !TK_ID.isManager) throw new Error('Only the manager can restore a backup.');
   if (!/^tk_\d{8}\.json$/.test(name)) throw new Error('Bad backup name.');
+  if (TK_ON_GOOGLE) return tkRestoreGoogle(name);
   return tkSerial(async () => {
     const secure = await tkSub(LOCAL.dir, TK_SECURE, true);
     const dir = await tkSub(secure, 'Backups', false); if (!dir) throw new Error('No backups folder.');
@@ -1547,7 +1719,7 @@ function tkBuildView(snap, flags) {
     } else {
       arr.push(next);
       const claimed = Date.parse(ev.at || ''); 
-      if (flags && claimed && Date.now() - claimed > TK_DELAY_MS) flags.push({ id: `${ev.key}|delay`, uid: ev.uid, entryId: ev.entry.id, kind: 'delayed', detail: `Check-in claims ${ev.at} but only reached the manager ${Math.round((Date.now() - claimed) / 60000)} min later (offline, or a wrong PC clock)`, at: nowIso });
+      if (flags && claimed && tkLastQuietAt && tkLastQuietAt - claimed > TK_DELAY_MS) flags.push({ id: `${ev.key}|delay`, uid: ev.uid, entryId: ev.entry.id, kind: 'delayed', detail: `Check-in claims ${ev.at}, but it was not in the folder when your app last checked ${Math.round((tkLastQuietAt - claimed) / 60000)} min after that time (offline, slow sync, or a wrong PC clock)`, at: nowIso });
     }
   });
   Object.keys(view).forEach(uid => view[uid].sort((a, b) => (b.date || '').localeCompare(a.date || '')));
@@ -1665,12 +1837,18 @@ async function tkFingerprint() {
     try { for await (const [name] of h.entries()) { n++; if (name > last) last = name; } } catch (_) {}
   }
   parts.push(n, last);
-  return parts.join('|');
+  const fp = parts.join('|');
+  // Remember when the manager's app last LOOKED at the folder and saw nothing new, so a check-in
+  // is only called "late" if it was already claimed >15 min before a look that did not find it.
+  if (tkLastFp && fp !== tkLastFp) tkLastQuietAt = tkLookAt;
+  tkLastFp = fp; tkLookAt = Date.now();
+  return fp;
 }
+let tkLastFp = '', tkLookAt = 0, tkLastQuietAt = 0;
 
 // Manager: create the folders (engineers can't create them under view-only parents).
 export async function ensureTimekeepingFolders(userIds) {
-  if (!LOCAL.dir || !TK_ID.isManager) return;
+  if (TK_ON_GOOGLE || !LOCAL.dir || !TK_ID.isManager) return;
   await tkSub(LOCAL.dir, TK_SECURE, true);
   const inbox = await tkSub(LOCAL.dir, TK_INBOX, true);
   for (const id of userIds || []) { if (/^[A-Za-z0-9_-]+$/.test(id || '')) await tkSub(inbox, id, true); }
